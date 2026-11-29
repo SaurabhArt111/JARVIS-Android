@@ -4,7 +4,9 @@ package com.jarvis.core.model
 enum class ReplyKind { ACTION, CHAT, ERROR, BLOCKED, INFO }
 
 /** Where a request came from. Used for speech policy, lock-screen policy and logging. */
-enum class Origin { TEXT, VOICE, WAKE, ISLAND, LOCK_SCREEN, ASSISTANT_GESTURE, NOTIFICATION, SCHEDULED }
+enum class Origin { TEXT, VOICE, WAKE, ISLAND, LOCK_SCREEN, ASSISTANT_GESTURE, NOTIFICATION, SCHEDULED,
+    /** Handed over by the paired PC through JARVIS Link (never handed back, never spoken on the phone). */
+    REMOTE }
 
 /** Things the user (or the system) must provide before a capability can work. Shown in the permission screen and in replies. */
 enum class Requirement {

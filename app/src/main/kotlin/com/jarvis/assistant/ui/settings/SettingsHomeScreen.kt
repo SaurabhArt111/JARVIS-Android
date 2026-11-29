@@ -23,6 +23,9 @@ class SettingsHomeScreen : SettingsPage() {
             link(s(R.string.ui_set_ai), s(R.string.ui_set_ai_sub), "cpu", aiState) { open("settings:ai") }
             link(s(R.string.ui_perm_title), s(R.string.ui_set_perm_sub), "shield", s(R.string.ui_set_perm_value, granted, p.allRequirements().size)) { open("permissions") }
             link(s(R.string.ui_set_assistant), s(R.string.ui_set_assistant_sub), "home", if (p.state(Requirement.ASSISTANT_ROLE) == PermState.GRANTED) s(R.string.ui_yes) else s(R.string.ui_no)) { open("settings:assistant") }
+            val st = app.link.status.value
+            link(s(R.string.link_title), s(R.string.link_handoff_sub), "smartphone", st.pc?.peer?.name ?: if (app.linkStore.peers().isEmpty()) s(R.string.ui_no) else "…") { open("link") }
+            link(s(R.string.brain_settings), s(R.string.brain_settings_sub), "database") { open("settings:brain") }
         }
         c.group(s(R.string.ui_set_assistant_group)) {
             link(s(R.string.ui_set_general), null, "user") { open("settings:general") }

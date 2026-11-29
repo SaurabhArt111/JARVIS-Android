@@ -12,7 +12,10 @@ import com.jarvis.core.ai.LlmEvent
 import com.jarvis.core.ai.LlmException
 import com.jarvis.core.ai.LlmGateway
 import com.jarvis.core.ai.LlmRole
+import com.jarvis.core.brain.Brain
 import com.jarvis.core.greeting.Greeting
+import com.jarvis.core.link.Handoff
+import com.jarvis.core.link.PcLink
 import com.jarvis.core.lock.LockPolicy
 import com.jarvis.core.lock.LockState
 import com.jarvis.core.model.ActionType
@@ -75,6 +78,10 @@ class DefaultAssistantEngine(
     private val lockProvider: () -> LockState = { LockState.UNLOCKED },
     private val onlineProvider: () -> Boolean = { services.permissions.state(Requirement.NETWORK) != PermState.DENIED },
     private val rng: Random = Random.Default,
+    /** Long-term memory (docs/BRAIN.md); null = off. */
+    private val brain: Brain? = null,
+    /** The paired PC (docs/LINK_PROTOCOL.md); a provider because the link is built after the engine. */
+    private val pcProvider: () -> PcLink? = { null },
 ) : AssistantEngine {
 
     val dialog = Dialog(services.clock)
@@ -225,15 +232,19 @@ class DefaultAssistantEngine(
         if (reply.kind != ReplyKind.ERROR && reply.extras["duplicate"] != true) {
             services.memory.rememberTurn(text, reply.text)
             if (reply.kind == ReplyKind.ACTION && reply.ok) dialog.noteAction(reply.text.take(140).trimEnd('.'))
+            afterTurn(text, reply, lock, origin)
         }
         lastReply = reply
         return deliver(reply, origin, lock)
     }
 
-    private suspend fun process(text: String, ctx: ToolContext): AssistantReply {
+    private suspend fun process(text: String, ctx: ToolContext, depth: Int = 0): AssistantReply {
         if (Safety.isDeleteRequest(text)) return AssistantReply(Safety.refusal(text), ok = false, kind = ReplyKind.BLOCKED, icon = "shield")
-        val clean = stripWake(text, services.settings.wakeWords()).ifEmpty { text }
+        var clean = stripWake(text, services.settings.wakeWords()).ifEmpty { text }
         if (dialog.waiting() != null) dialog.resume(clean)?.let { return it }
+        val (pre, rewritten) = memoryAndLink(clean, ctx, depth)
+        if (pre != null) return pre
+        clean = rewritten
         val agentOn = services.settings.flag(Keys.AGENT_MODE, true)
         if (!agentOn) return route(clean, ctx)
         if (!llm.configured()) {
@@ -246,7 +257,7 @@ class DefaultAssistantEngine(
         }
         return try {
             val online = onlineProvider()
-            val prompt = Prompts.agent(services.settings.assistantName(), services.settings.userName(), services.clock.now(), world.block(dialog, ctx.lock, online))
+            val prompt = Prompts.agent(services.settings.assistantName(), services.settings.userName(), services.clock.now(), worldBlock(ctx.lock, online, clean))
             agent.run(clean, ctx, prompt, router.toolsFor(ctx.lock, online)) { label -> _events.tryEmit(EngineEvent.Thinking(label)) }
         } catch (e: LlmException) {
             if (!services.settings.flag(Keys.AGENT_FALLBACK, true)) throw e
@@ -260,6 +271,78 @@ class DefaultAssistantEngine(
         }
     }
 
+    // ================================================================================================ memory + PC link
+    private fun brainOn(): Brain? = brain?.takeIf { services.settings.flag(Keys.BRAIN_ENABLED, true) }
+
+    /**
+     * (reply or null, text to work on). Memory statements and questions are answered from the vault (no AI needed), a learned command runs its
+     * steps, "my brother" becomes the name the vault knows, and requests that only the PC can do (or said "on my PC") are handed to it.
+     */
+    private suspend fun memoryAndLink(clean0: String, ctx: ToolContext, depth: Int): Pair<AssistantReply?, String> {
+        var clean = clean0
+        val b = brainOn()
+        val locked = lockPolicy.effectivelyLocked(ctx.lock)
+        if (b != null) {
+            b.capture(clean)?.let { cap ->
+                if (locked && cap.kind != "refused") return AssistantReply("Unlock your phone first: what I remember about you is private.", ok = false, kind = ReplyKind.CHAT, icon = "lock") to clean
+                cap.actions["set_username"]?.let { services.settings.set(Keys.USERNAME, it) }
+                val icon = when (cap.kind) { "refused" -> "shield"; "answer" -> "database"; "command" -> "zap"; else -> "database" }
+                return AssistantReply(cap.reply, ok = cap.kind != "refused", kind = if (cap.kind == "answer") ReplyKind.CHAT else ReplyKind.ACTION, icon = icon, sensitive = true) to clean
+            }
+            if (depth == 0) b.commandFor(clean)?.let { (note, steps) ->
+                val parts = ArrayList<String>()
+                var ok = true
+                for (step in steps) {
+                    _events.tryEmit(EngineEvent.Thinking("${note.title}: $step"))
+                    val r = process(step, ctx, depth + 1)
+                    ok = ok && r.ok
+                    r.text.trim().takeIf { it.isNotEmpty() }?.let { parts += if (it.last() in ".!?") it else "$it." }
+                }
+                return AssistantReply("${note.title}: " + parts.joinToString(" "), ok = ok, kind = ReplyKind.ACTION, icon = "zap") to clean
+            }
+            if (!locked) clean = b.expand(clean)
+        }
+        val link = pcProvider()
+        if (link != null && ctx.origin != Origin.REMOTE && link.paired() && services.settings.flag(Keys.LINK_HANDOFF, true)) {
+            val r = Handoff.route(clean, "android")
+            if (r.target == "pc") {
+                _events.tryEmit(EngineEvent.Thinking("Handing over to ${link.pcName()}…"))
+                val res = link.runOnPc(r.text, ctx.origin.name.lowercase(), 30_000)
+                val t0 = res.text.trim().ifEmpty { if (res.ok) "Done on your PC." else "Your PC couldn't do that." }
+                val t = if (res.ok && !t0.lowercase().startsWith("on your pc")) "On your PC: $t0" else t0
+                return AssistantReply(t, ok = res.ok, kind = if (res.ok) ReplyKind.ACTION else ReplyKind.ERROR, icon = if (res.ok) "monitor" else "alert") to clean
+            }
+            if (r.target == "local" && r.reason == "explicit") clean = r.text
+        }
+        return null to clean
+    }
+
+    /** The world block plus what memory knows about this request (only when personal data may be shared) and whether the PC is linked. */
+    private suspend fun worldBlock(lock: LockState, online: Boolean, text: String): String {
+        var w = world.block(dialog, lock, online)
+        val b = brainOn()
+        if (b != null && services.settings.flag(Keys.AI_SHARE_PERSONAL, true) && !lockPolicy.effectivelyLocked(lock)) {
+            val mem = b.recall(text, services.settings.int(Keys.BRAIN_PROMPT_CHARS, 900).coerceIn(300, 4000))
+            if (mem.isNotEmpty()) w += "\n\n" + mem
+        }
+        val link = pcProvider()
+        if (link != null && link.connected()) w += "\n(The user's PC \"${link.pcName()}\" is connected through JARVIS Link: window control, typing and anything said 'on my PC' are handed to it automatically.)"
+        return w
+    }
+
+    /** One line in today's Daily note; optionally the AI picks durable facts out of a conversation. */
+    private fun afterTurn(text: String, reply: AssistantReply, lock: LockState, origin: Origin) {
+        val b = brainOn() ?: return
+        val private = lockPolicy.effectivelyLocked(lock) || reply.extras["secret"] == true
+        scope.launch {
+            try {
+                if (services.settings.flag(Keys.BRAIN_DAILY_LOG, true)) b.log(if (origin == Origin.REMOTE) "(from PC) $text" else text, reply.text, "android", private)
+                if (!private && reply.kind == ReplyKind.CHAT && services.settings.flag(Keys.BRAIN_AUTO_LEARN, false) && llm.configured())
+                    b.learn(text, reply.text) { msgs -> llm.chat(msgs, LlmRole.CHAT, 0.2, 300) }
+            } catch (e: CancellationException) { throw e } catch (e: Exception) { services.log.w("Engine", "memory work after a turn failed (${e.javaClass.simpleName})") }
+        }
+    }
+
     /** AgentMode Off (or the model cannot call tools): local commands first, then plain chat. */
     private suspend fun route(clean: String, ctx: ToolContext): AssistantReply {
         runOffline(clean, ctx)?.let { return it }
@@ -270,7 +353,7 @@ class DefaultAssistantEngine(
     /** Chat only: the model talks, never acts. If its answer CLAIMS an action it could not have done, re-read the request as a command or say so plainly. */
     private suspend fun chat(clean: String, ctx: ToolContext): AssistantReply {
         val online = onlineProvider()
-        val sys = Prompts.chat(services.settings.assistantName(), services.settings.userName(), services.clock.now(), world.block(dialog, ctx.lock, online))
+        val sys = Prompts.chat(services.settings.assistantName(), services.settings.userName(), services.clock.now(), worldBlock(ctx.lock, online, clean))
         val msgs = ArrayList<Map<String, Any?>>()
         msgs += mapOf("role" to "system", "content" to sys)
         services.memory.recent(AgentLoop.CONTEXT_TURNS).forEach { msgs += mapOf("role" to it.role, "content" to it.content) }
@@ -309,7 +392,7 @@ class DefaultAssistantEngine(
         val wantSpeech = shown.speak && !muted() && shown.kind != ReplyKind.INFO && when (origin) {
             Origin.VOICE, Origin.WAKE -> true
             Origin.ISLAND -> services.settings.flag(Keys.ISLAND_SPEAK, false) || services.settings.flag(Keys.SPEAK_REPLIES, false)
-            Origin.SCHEDULED, Origin.NOTIFICATION -> false
+            Origin.SCHEDULED, Origin.NOTIFICATION, Origin.REMOTE -> false
             else -> services.settings.flag(Keys.SPEAK_REPLIES, false)
         }
         if (wantSpeech) {   // [shown] is already redacted when the phone is locked, so speaking it never reads out personal text

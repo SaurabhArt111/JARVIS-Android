@@ -34,7 +34,8 @@ class AiPage : SettingsPage() {
 
         c.group(s(R.string.ui_ai_which)) {
             choice(s(R.string.ui_ai_mode), Keys.AI_MODE, listOf("auto" to s(R.string.ui_ai_mode_auto), "cloud" to s(R.string.ui_ai_mode_cloud), "local" to s(R.string.ui_ai_mode_local)), "auto", s(R.string.ui_ai_mode_sub))
-            val providers = listOf("auto" to s(R.string.ui_ai_auto), "groq" to "Groq", "cohere" to "Cohere", "openai" to "OpenAI", "ollama" to "Ollama (local)")
+            val providers = listOf("auto" to s(R.string.ui_ai_auto), "groq" to "Groq", "gemini" to "Google Gemini", "cohere" to "Cohere", "openrouter" to "OpenRouter",
+                "mistral" to "Mistral", "deepseek" to "DeepSeek", "cerebras" to "Cerebras", "together" to "Together AI", "openai" to "OpenAI", "ollama" to "Ollama (local)")
             choice(s(R.string.ui_ai_chat_provider), Keys.CHAT_PROVIDER, providers, "auto", s(R.string.ui_ai_chat_provider_sub))
             choice(s(R.string.ui_ai_decision_provider), Keys.DECISION_PROVIDER, providers, "auto", s(R.string.ui_ai_decision_provider_sub))
         }
@@ -50,6 +51,18 @@ class AiPage : SettingsPage() {
             textRow(s(R.string.ui_ai_openai_url), Keys.OPENAI_BASE_URL, "https://api.openai.com/v1", s(R.string.ui_ai_openai_url_sub), { httpsOrLocal(it) })
             textRow(s(R.string.ui_ai_ollama_url), Keys.OLLAMA_URL, "http://localhost:11434", s(R.string.ui_ai_ollama_url_sub), { httpsOrLocal(it) })
             textRow(s(R.string.ui_ai_ollama_model), Keys.OLLAMA_MODEL, "llama3.1")
+        }
+        c.group(s(R.string.ai_more_clouds), s(R.string.ai_more_clouds_note)) {
+            choice(s(R.string.ai_preferred_cloud), Keys.PREFERRED_CLOUD, listOf("auto" to s(R.string.ui_ai_auto), "groq" to "Groq", "gemini" to "Google Gemini", "cohere" to "Cohere",
+                "openrouter" to "OpenRouter", "mistral" to "Mistral", "deepseek" to "DeepSeek", "cerebras" to "Cerebras", "together" to "Together AI", "openai" to "OpenAI"), "auto", s(R.string.ai_preferred_cloud_sub)) { app.llm.resetAfterSettingsChange() }
+            for ((label, key, model, where) in listOf(
+                arrayOf("Google Gemini", Keys.GEMINI_API_KEY, Keys.GEMINI_MODEL, "aistudio.google.com"), arrayOf("OpenRouter", Keys.OPENROUTER_API_KEY, Keys.OPENROUTER_MODEL, "openrouter.ai/keys"),
+                arrayOf("Mistral", Keys.MISTRAL_API_KEY, Keys.MISTRAL_MODEL, "console.mistral.ai"), arrayOf("DeepSeek", Keys.DEEPSEEK_API_KEY, Keys.DEEPSEEK_MODEL, "platform.deepseek.com"),
+                arrayOf("Cerebras", Keys.CEREBRAS_API_KEY, Keys.CEREBRAS_MODEL, "cloud.cerebras.ai"), arrayOf("Together AI", Keys.TOGETHER_API_KEY, Keys.TOGETHER_MODEL, "api.together.xyz"),
+            )) {
+                secretRow(label, key, where) { app.llm.resetAfterSettingsChange() }
+                textRow(s(R.string.ai_model_of, label), model, s(R.string.ui_ai_model_hint)) { app.llm.resetAfterSettingsChange() }
+            }
         }
         c.group(s(R.string.ui_ai_agent), s(R.string.ui_ai_agent_note)) {
             flag(s(R.string.ui_ai_agent_on), s(R.string.ui_ai_agent_on_sub), Keys.AGENT_MODE, true)

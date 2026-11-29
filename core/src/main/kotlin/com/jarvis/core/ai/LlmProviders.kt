@@ -463,3 +463,91 @@ internal class OpenAiProvider(s: Settings, h: HttpClient, c: JarvisClock, l: Jar
         return ChatResult(openAiToolsRequest(base(), auth(), model, messages, tools, temperature, maxTokens, timeoutMs, emptyMap(), force), model)
     }
 }
+
+// ================================================================================================== OpenAI-compatible presets
+/**
+ * A cloud with an OpenAI-compatible Chat Completions API and its own key slot: Google Gemini (generativelanguage.googleapis.com/v1beta/openai),
+ * OpenRouter, Mistral, DeepSeek, Cerebras and Together. The model set in Settings wins; else the best one the service lists; else [defaultModel].
+ * Same presets as Desktop's Backend/ai/LLM.py.
+ */
+internal class OpenAiCompatProvider(
+    name: String, s: Settings, h: HttpClient, c: JarvisClock, l: JarvisLog, t: LlmTuning,
+    private val base: String, private val keyName: String, private val modelName: String, private val defaultModel: String,
+    private val pref: List<Regex> = emptyList(), private val discoverModels: Boolean = true,
+) : LlmProvider(name, s, h, c, l, t) {
+    override fun key() = Settings.cleanSecret(settings.get(keyName))
+    override fun configuredModel() = Settings.cleanSecret(settings.get(modelName))
+    private fun auth(): Map<String, String> = mapOf("Authorization" to "Bearer ${key()}") +
+        (if (name == "openrouter") mapOf("HTTP-Referer" to "https://github.com/jarvis-assistant", "X-Title" to "JARVIS") else emptyMap())
+
+    override fun rank(model: String, role: LlmRole): Int {
+        val i = pref.indexOfFirst { it.containsMatchIn(model) }
+        val base = if (i >= 0) i else 50
+        if (name != "gemini") return base
+        val v = Regex("gemini-(\\d+(?:\\.\\d+)?)").find(model)?.groupValues?.get(1)?.toDoubleOrNull() ?: 0.0
+        return base * 1000 - (v * 100).toInt()          // newest Gemini first inside the same rank
+    }
+
+    override suspend fun listModels(): List<String> {
+        if (!discoverModels) return emptyList()
+        val r = getJson("$base/models", auth(), 8_000)
+        if (r.status != 200) throw LlmWire.httpError(name, r)
+        return Json.list(Json.parseObjectOrNull(r.text)?.get("data")).orEmpty()
+            .mapNotNull { Json.str(Json.obj(it)?.get("id"))?.removePrefix("models/") }
+            .filter { !Regex("embed|image|tts|audio|live|transcri|aqa|imagen|veo|learnlm|robotics", RegexOption.IGNORE_CASE).containsMatchIn(it) }
+    }
+
+    override suspend fun candidates(role: LlmRole): List<String> {
+        val out = super.candidates(role).toMutableList()
+        if (defaultModel.isNotEmpty() && defaultModel !in out) out += defaultModel
+        return out.take(4)
+    }
+
+    override suspend fun chat(messages: List<Map<String, Any?>>, temperature: Double, maxTokens: Int, timeoutMs: Int, role: LlmRole): ChatResult<String> {
+        var last: LlmException? = null
+        for (model in candidates(role).ifEmpty { listOf(defaultModel) }) {
+            val r = postJson("$base/chat/completions", auth(), mapOf("model" to model, "messages" to messages, "temperature" to temperature, "max_tokens" to maxTokens), timeoutMs)
+            if (r.status == 200) {
+                val text = LlmWire.stripThink(Json.str(Json.path(parseBody(r), "choices", 0, "message", "content")))
+                if (text.isNotEmpty()) return ChatResult(text, model)
+                last = LlmException("${LlmWire.nameOf(name)} returned an empty answer.", LlmErrorKind.ERROR, name)
+                continue
+            }
+            val err = LlmWire.httpError(name, r, model)
+            last = err
+            if (err.kind == LlmErrorKind.MODEL || (r.status == 400 && "model" in LlmWire.errorMessage(r).lowercase())) { markBad(model); continue }
+            throw err
+        }
+        throw last ?: LlmException("${LlmWire.nameOf(name)} did not answer.", LlmErrorKind.ERROR, name)
+    }
+
+    override suspend fun chatTools(
+        messages: List<Map<String, Any?>>, tools: List<Map<String, Any?>>, temperature: Double, maxTokens: Int, timeoutMs: Int, role: LlmRole, force: Boolean,
+    ): ChatResult<AiMessage> {
+        var last: LlmException? = null
+        for (model in candidates(role).ifEmpty { listOf(defaultModel) }) {
+            try {
+                return ChatResult(openAiToolsRequest(base, auth(), model, messages, tools, temperature, maxTokens, timeoutMs, emptyMap(), force), model)
+            } catch (e: LlmException) {
+                last = e
+                if (e.kind == LlmErrorKind.MODEL) { markBad(model, 900); continue }
+                throw e
+            }
+        }
+        throw last ?: LlmException("${LlmWire.nameOf(name)} did not answer.", LlmErrorKind.ERROR, name)
+    }
+
+    companion object {
+        fun presets(s: Settings, h: HttpClient, c: JarvisClock, l: JarvisLog, t: LlmTuning): List<LlmProvider> = listOf(
+            OpenAiCompatProvider("gemini", s, h, c, l, t, "https://generativelanguage.googleapis.com/v1beta/openai", Keys.GEMINI_API_KEY, Keys.GEMINI_MODEL,
+                "gemini-2.5-flash", listOf("flash(?!.*lite)(?!.*preview)", "flash", "pro(?!.*preview)", "pro", "gemma").map { Regex(it, RegexOption.IGNORE_CASE) }),
+            OpenAiCompatProvider("openrouter", s, h, c, l, t, "https://openrouter.ai/api/v1", Keys.OPENROUTER_API_KEY, Keys.OPENROUTER_MODEL, "openrouter/auto", discoverModels = false),
+            OpenAiCompatProvider("mistral", s, h, c, l, t, "https://api.mistral.ai/v1", Keys.MISTRAL_API_KEY, Keys.MISTRAL_MODEL, "mistral-small-latest",
+                listOf("mistral-small-latest", "mistral-medium-latest", "mistral-large-latest", "ministral").map { Regex(it) }),
+            OpenAiCompatProvider("deepseek", s, h, c, l, t, "https://api.deepseek.com/v1", Keys.DEEPSEEK_API_KEY, Keys.DEEPSEEK_MODEL, "deepseek-chat", listOf(Regex("deepseek-chat"))),
+            OpenAiCompatProvider("cerebras", s, h, c, l, t, "https://api.cerebras.ai/v1", Keys.CEREBRAS_API_KEY, Keys.CEREBRAS_MODEL, "",
+                listOf("gpt-oss-120b", "llama-3\\.3-70b", "qwen", "llama").map { Regex(it) }),
+            OpenAiCompatProvider("together", s, h, c, l, t, "https://api.together.xyz/v1", Keys.TOGETHER_API_KEY, Keys.TOGETHER_MODEL, "meta-llama/Llama-3.3-70B-Instruct-Turbo", discoverModels = false),
+        )
+    }
+}

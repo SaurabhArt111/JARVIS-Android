@@ -38,7 +38,7 @@ class DefaultLlmGateway(
         CohereProvider(settings, http, clock, log, tuning),
         OllamaProvider(settings, http, clock, log, tuning),
         OpenAiProvider(settings, http, clock, log, tuning),
-    ).associateBy { it.name }
+    ).plus(OpenAiCompatProvider.presets(settings, http, clock, log, tuning)).associateBy { it.name }
 
     val providerHealth = ProviderHealth(clock)
     private val _events = MSF<LlmEvent>(extraBufferCapacity = 32, onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST)
@@ -55,7 +55,10 @@ class DefaultLlmGateway(
 
     /** Provider ids to try, in order, for [role]. */
     fun order(role: LlmRole = LlmRole.CHAT): List<String> {
-        var base = if (role == LlmRole.DECISION) listOf("cohere", "groq", "openai", "ollama") else listOf("groq", "cohere", "openai", "ollama")
+        val clouds = listOf("gemini", "openrouter", "mistral", "deepseek", "cerebras", "together")
+        var base = if (role == LlmRole.DECISION) listOf("cohere", "groq") + clouds + listOf("openai", "ollama") else listOf("groq", "gemini", "cohere") + clouds.drop(1) + listOf("openai", "ollama")
+        val cloudPref = settings.get(Keys.PREFERRED_CLOUD, "auto").lowercase()
+        if (cloudPref in providers && cloudPref != "ollama") base = listOf(cloudPref) + base.filter { it != cloudPref }
         val pref = settings.get(if (role == LlmRole.DECISION) Keys.DECISION_PROVIDER else Keys.CHAT_PROVIDER, "auto").lowercase()
         if (pref in providers) base = listOf(pref) + base.filter { it != pref }
         return when (mode()) {

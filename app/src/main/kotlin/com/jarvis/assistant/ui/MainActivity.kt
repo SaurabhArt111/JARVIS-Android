@@ -23,8 +23,9 @@ class MainActivity : BaseActivity(), PageOpener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val tabs = listOf(
+            ScreenHost.Tab("home", getString(R.string.ui_tab_home), "home"),
             ScreenHost.Tab("chat", getString(R.string.ui_tab_chat), "message-circle"),
-            ScreenHost.Tab("library", getString(R.string.ui_tab_library), "folder"),
+            ScreenHost.Tab("brain", getString(R.string.ui_tab_brain), "database"),
             ScreenHost.Tab("reminders", getString(R.string.ui_tab_reminders), "bell"),
             ScreenHost.Tab("settings", getString(R.string.ui_tab_settings), "settings"),
         )
@@ -32,7 +33,7 @@ class MainActivity : BaseActivity(), PageOpener {
         setContentView(host.root)
         setBackEnabled(true)
         val saved = savedInstanceState?.getStringArrayList(STACK)
-        if (saved == null || !host.restore(saved)) host.openTab("chat")
+        if (saved == null || !host.restore(saved)) host.openTab("home")
         if (savedInstanceState == null) {
             if (!container.settings.flag(com.jarvis.core.settings.Keys.ONBOARDED, false)) Screens.create("onboarding")?.let { host.push(it) }
             handle(intent)
@@ -46,15 +47,24 @@ class MainActivity : BaseActivity(), PageOpener {
     override fun onResume() {
         super.onResume()
         host.onActivityResumed()
+        com.jarvis.assistant.link.LinkService.startIfPaired(this)     // from the visible app: Android allows starting the link service
         if (resumeListening) { resumeListening = false; window.decorView.post { startListeningFromForeground() } }
     }
 
     override fun onThemeOrSizeChanged() { host.rebuild() }
 
+    /** Android only lets the focused app read the clipboard: when JARVIS gets the focus, text copied since last time goes to the PC (if the user wants that). */
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus || !container.settings.flag(com.jarvis.core.settings.Keys.LINK_CLIPBOARD_TO_PC, true) || !container.link.connected()) return
+        val text = try { getSystemService(android.content.ClipboardManager::class.java)?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString() } catch (e: Exception) { null }
+        if (!text.isNullOrBlank() && text != lastClip) { lastClip = text; container.link.sendClipboard(text) }
+    }
+
     override fun onBackRequested(): Boolean {
         if (host.back()) return true
-        // a tab other than Chat: go to Chat first, like most tabbed apps
-        if (host.current?.id != "chat") { host.openTab("chat"); return true }
+        // a tab other than Home: go to Home first, like most tabbed apps
+        if (host.current?.id != "home") { host.openTab("home"); return true }
         return false
     }
 
@@ -94,5 +104,9 @@ class MainActivity : BaseActivity(), PageOpener {
         if (!r.ok) Dialogs.message(this, ui, getString(R.string.ui_bg_listening_title), r.message)
     }
 
-    companion object { private const val STACK = "stack" }
+    companion object {
+        private const val STACK = "stack"
+        /** The last clipboard text exchanged with the PC (in either direction), so it is not sent back. */
+        @Volatile var lastClip: String? = null
+    }
 }

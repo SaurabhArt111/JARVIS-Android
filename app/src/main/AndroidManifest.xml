@@ -27,6 +27,11 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />      <!-- the always-visible "listening" service -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" /> <!-- Android 14+: the service type that may use the microphone -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" /> <!-- Android 14+: the island overlay service (see its declaration) -->
+    <!-- LINK-BEGIN: JARVIS Link (the paired PC, docs/LINK_PROTOCOL.md) -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" /> <!-- Android 14+: the "connected to your PC" service -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />  <!-- hear the PC's discovery broadcasts on Wi-Fi (also what connectedDevice requires) -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- LINK-END -->
 
     <!-- hardware that is nice to have but never required: JARVIS installs on phones without them and says so when a request needs it -->
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
@@ -143,6 +148,28 @@
             android:excludeFromRecents="true"
             android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode|fontScale|density|layoutDirection|locale" />
+        <!-- LINK-BEGIN: "Send to PC" in the share sheet + the invisible clipboard sender (notification button and Quick Settings tile) -->
+        <activity
+            android:name=".link.ShareToPcActivity"
+            android:exported="true"
+            android:label="@string/link_share_label"
+            android:icon="@drawable/ic_smartphone"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity="">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity>
+        <!-- LINK-END -->
         <!-- ACTIVITIES-END -->
 
         <!-- SERVICES-BEGIN -->
@@ -221,6 +248,23 @@
                 <action android:name="android.service.quicksettings.action.QS_TILE" />
             </intent-filter>
         </service>
+        <!-- LINK-BEGIN -->
+        <!-- Stays connected to JARVIS on the user's PC while one is paired (type connectedDevice: "maintains a connection to another device the user owns"). Ongoing, minimal notification with Disconnect. -->
+        <service
+            android:name=".link.LinkService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+        <service
+            android:name=".link.PcClipTileService"
+            android:label="@string/link_tile_label"
+            android:icon="@drawable/ic_smartphone"
+            android:exported="true"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+        <!-- LINK-END -->
         <!-- SERVICES-END -->
 
         <!-- RECEIVERS-BEGIN -->

@@ -6,7 +6,10 @@ import java.util.UUID
 
 /** Pure helpers for the provider wire formats (OpenAI-shaped, Cohere v2, Ollama). Ported from Backend/LLM.py. */
 internal object LlmWire {
-    val NAMES = mapOf("groq" to "Groq", "cohere" to "Cohere", "ollama" to "Ollama (local)", "openai" to "OpenAI")
+    val NAMES = mapOf(
+        "groq" to "Groq", "cohere" to "Cohere", "ollama" to "Ollama (local)", "openai" to "OpenAI", "gemini" to "Google Gemini", "openrouter" to "OpenRouter",
+        "mistral" to "Mistral", "deepseek" to "DeepSeek", "cerebras" to "Cerebras", "together" to "Together AI",
+    )
     fun nameOf(provider: String) = NAMES[provider] ?: provider
 
     private val THINK = Regex("<think>.*?</think>", RegexOption.DOT_MATCHES_ALL)

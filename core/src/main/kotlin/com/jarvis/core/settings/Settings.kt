@@ -141,7 +141,22 @@ class Settings(private val store: SettingsStore) {
             Keys.ONBOARDED to "Off",
             Keys.CRASH_REPORTING to "Off",         // optional external crash reporting is never enabled implicitly
             Keys.AI_SHARE_PERSONAL to "On",
-            Keys.CONTACT_AI_CHECK to "On",         // let the AI pick the right contact when the recogniser misheard the name (sends only a few similar-sounding names)
+            Keys.CONTACT_AI_CHECK to "On",
+            // memory
+            Keys.BRAIN_ENABLED to "On",
+            Keys.BRAIN_DAILY_LOG to "On",
+            Keys.BRAIN_AUTO_LEARN to "Off",
+            Keys.BRAIN_PROMPT_CHARS to "900",
+            // PC link
+            Keys.LINK_ENABLED to "On",
+            Keys.LINK_DIRECT to "On",
+            Keys.LINK_RELAY_URL to "",
+            Keys.LINK_MANUAL_ADDRESS to "",
+            Keys.LINK_CLIPBOARD_TO_PC to "On",
+            Keys.LINK_MIRROR_NOTIFICATIONS to "Off",   // phone notifications on the PC: opt-in (needs the notification listener too)
+            Keys.LINK_ACCEPT_FILES to "On",
+            Keys.LINK_HANDOFF to "On",
+            Keys.PREFERRED_CLOUD to "auto",         // let the AI pick the right contact when the recogniser misheard the name (sends only a few similar-sounding names)
         )
     }
 }
@@ -171,6 +186,18 @@ object Keys {
     const val SERP_API_KEY = "SerpAPIKey"
     const val HUGGINGFACE_API_KEY = "HuggingFaceAPIKey"
     const val POLLINATIONS_API_KEY = "PollinationsAPIKey"
+    const val GEMINI_API_KEY = "GeminiAPIKey"
+    const val GEMINI_MODEL = "GeminiModel"
+    const val OPENROUTER_API_KEY = "OpenRouterAPIKey"
+    const val OPENROUTER_MODEL = "OpenRouterModel"
+    const val MISTRAL_API_KEY = "MistralAPIKey"
+    const val MISTRAL_MODEL = "MistralModel"
+    const val DEEPSEEK_API_KEY = "DeepSeekAPIKey"
+    const val DEEPSEEK_MODEL = "DeepSeekModel"
+    const val CEREBRAS_API_KEY = "CerebrasAPIKey"
+    const val CEREBRAS_MODEL = "CerebrasModel"
+    const val TOGETHER_API_KEY = "TogetherAPIKey"
+    const val TOGETHER_MODEL = "TogetherModel"
     const val AGENT_MODE = "AgentMode"
     const val AGENT_MAX_STEPS = "AgentMaxSteps"
     const val AGENT_FALLBACK = "AgentFallback"
@@ -231,4 +258,25 @@ object Keys {
     /** On = reminders/notes/notification text may be sent to the chosen AI provider as context for answers. Off = only counts and titles are. */
     const val AI_SHARE_PERSONAL = "AIShareContext"
     const val CONTACT_AI_CHECK = "ContactAiCheck"
+
+    // ---- Brain (long-term memory, docs/BRAIN.md)
+    const val BRAIN_ENABLED = "BrainEnabled"
+    const val BRAIN_DAILY_LOG = "BrainDailyLog"
+    const val BRAIN_AUTO_LEARN = "BrainAutoLearn"
+    const val BRAIN_PROMPT_CHARS = "BrainPromptChars"
+
+    // ---- JARVIS Link (PC <-> phone, docs/LINK_PROTOCOL.md)
+    const val LINK_ENABLED = "LinkEnabled"
+    const val LINK_DIRECT = "LinkDirect"
+    const val LINK_RELAY_URL = "LinkRelayURL"
+    const val LINK_RELAY_TOKEN = "LinkRelayToken"
+    const val LINK_MANUAL_ADDRESS = "LinkManualAddress"
+    const val LINK_CLIPBOARD_TO_PC = "LinkClipboardToPc"
+    const val LINK_MIRROR_NOTIFICATIONS = "LinkMirrorNotifications"
+    const val LINK_ACCEPT_FILES = "LinkAcceptFiles"
+    const val LINK_HANDOFF = "LinkHandoff"
+    const val LINK_DEVICE_ID = "LinkDeviceId"
+    const val LINK_DEVICE_NAME = "LinkDeviceName"
+    const val LINK_PEERS = "LinkPeers"
+    const val PREFERRED_CLOUD = "PreferredCloud"
 }

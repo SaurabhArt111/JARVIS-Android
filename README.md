@@ -1,12 +1,48 @@
 # JARVIS for Android
 
-A native Android (Kotlin) rebuild of the desktop Python JARVIS assistant: an agent loop with tools (reminders, notes, timers, alarms, calls, messages, apps, media, device control, web search, weather,
-image generation, calculator, saved documents), several AI providers with fallback, honest results, an optional wake word, a Dynamic-Island-style overlay, a lock-screen assistant, and the long-press-Home
-assistant gesture ("Jarvis Air").
+<div align="center">
 
-> **Read this first - what has and has not been verified.** This project was written and checked in a sandbox with **no Android SDK, no Gradle plugin downloads and no phone or emulator**.
-> It has **never been built with Gradle** and **never run on a device**. What *has* been checked is listed under [Verification](#verification). Treat the first Android Studio build as the real
-> first build: fix-ups (a dependency version, a lint error) are possible. `docs/FEATURE_STATUS.md` says, feature by feature, what is tested, compiled only, or unverified.
+**A native, privacy-conscious Android assistant built for voice, on-device tools, and connected workflows.**
+
+[![Android](https://img.shields.io/badge/Android-10%2B-3DDC84?logo=android&logoColor=white)](https://developer.android.com/)
+[![API](https://img.shields.io/badge/API-29%E2%80%9336-4285F4)](#requirements)
+[![Kotlin](https://img.shields.io/badge/Kotlin-Native-7F52FF?logo=kotlin&logoColor=white)](https://kotlinlang.org/)
+[![Version](https://img.shields.io/badge/Version-0.2.0-blue)](app/build.gradle.kts)
+[![License](https://img.shields.io/badge/License-Not%20selected-orange)](#licences-and-attributions)
+
+</div>
+
+JARVIS is a Kotlin-based Android assistant that combines an agent loop, practical device tools, multiple AI providers, on-device wake-word support, and a clean, custom UI. It can manage reminders and timers, control apps and media, search the web, generate images, maintain notes and memories, and securely connect with JARVIS Desktop.
+
+> [!IMPORTANT]
+> **Verification status:** This repository is under active development. Features may be untested on real phones and specific Android OEM builds. See [Verification](#verification) for what has and has not been validated, and [Feature Status](docs/FEATURE_STATUS.md) for the support level of each feature.
+
+## What is new in 0.2.0
+
+- **PC Link** - Pair directly with JARVIS Desktop over Wi-Fi, with relay fallback and end-to-end encryption.
+- **Brain** - Store persistent, Obsidian-compatible memories locally and sync them with the PC.
+- **Home** - A redesigned first screen with voice access, PC status, reminders, shortcuts, and memories.
+- **Expanded AI support** - Add Google Gemini, OpenRouter, Mistral, DeepSeek, Cerebras, and Together AI alongside existing providers.
+- **Cross-device actions** - Send files and clipboard content, share status, and hand off supported phone or PC actions.
+
+## Highlights
+
+| | |
+|---|---|
+| **Voice & wake word** | Use an assistant gesture or an opt-in "Hey JARVIS" foreground service. |
+| **AI with fallback** | Choose cloud providers or Ollama for local inference and role-specific routing. |
+| **Practical automation** | Reminders, timers, alarms, calls, messages, notes, apps, media, storage, and device controls. |
+| **Desktop connectivity** | Connect and control supported workflows across JARVIS for Android and JARVIS Desktop. |
+| **Island & lock-screen UI** | Optional Dynamic-Island-style overlay and lock-screen assistant experience. |
+| **Private by design** | Android Keystore-protected secrets, redacted logs, scoped storage, and configurable personal-data sharing. |
+
+## Documentation
+
+- [Architecture](docs/ARCHITECTURE.md)
+- [Assistant setup](docs/ASSISTANT_SETUP.md)
+- [Permissions](docs/PERMISSIONS.md)
+- [Background listening](docs/BACKGROUND_LISTENING.md)
+- [Feature status](docs/FEATURE_STATUS.md)
 
 ## Requirements
 * Android Studio with AGP 8.10.1 support (Narwhal 2025.1.1 or newer), JDK 17, Android SDK Platform 36.

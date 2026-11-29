@@ -148,10 +148,33 @@ class AppContainer(val app: Application) {
     private val registry: ToolRegistry by lazy { ToolRegistry.default(services, reminderService, noteService) }
     val capabilityRouter: CapabilityRouter by lazy { CapabilityRouter(services, registry) }
 
+    // ---- long-term memory (docs/BRAIN.md) and the PC link (docs/LINK_PROTOCOL.md)
+    val brain: com.jarvis.core.brain.Brain by lazy {
+        com.jarvis.core.brain.Brain(com.jarvis.core.brain.Vault(java.io.File(app.filesDir, "brain"), "android")).also { com.jarvis.core.brain.Brain.seed(it.vault) }
+    }
+    val linkStore: com.jarvis.assistant.link.AndroidLinkStore by lazy { com.jarvis.assistant.link.AndroidLinkStore(settings) }
+    val link: com.jarvis.core.link.LinkClient by lazy {
+        com.jarvis.core.link.LinkClient(
+            linkStore, com.jarvis.assistant.link.AndroidLinkHost(app, this), { linkConfig() }, scope, appLog,
+            com.jarvis.assistant.link.AndroidLanDiscovery(app) { linkStore.identity },
+        )
+    }
+
+    fun linkConfig() = com.jarvis.core.link.LinkConfig(
+        enabled = settings.flag(com.jarvis.core.settings.Keys.LINK_ENABLED, true),
+        direct = settings.flag(com.jarvis.core.settings.Keys.LINK_DIRECT, true),
+        relayUrl = settings.get(com.jarvis.core.settings.Keys.LINK_RELAY_URL).trim(),
+        relayToken = settings.get(com.jarvis.core.settings.Keys.LINK_RELAY_TOKEN).trim(),
+        manualAddress = settings.get(com.jarvis.core.settings.Keys.LINK_MANUAL_ADDRESS).trim(),
+        autoAcceptFiles = settings.flag(com.jarvis.core.settings.Keys.LINK_ACCEPT_FILES, true),
+    )
+
     val engine: DefaultAssistantEngine by lazy {
         DefaultAssistantEngine(
             services, llm, scope, registry, lockPolicy, capabilityRouter,
             lockProvider = { lockState.read() }, onlineProvider = { permissions.isOnline() },
+            brain = brain,
+            pcProvider = { if (settings.flag(com.jarvis.core.settings.Keys.LINK_ENABLED, true)) link else null },
         )
     }
 

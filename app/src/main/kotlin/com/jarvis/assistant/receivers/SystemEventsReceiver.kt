@@ -42,6 +42,9 @@ class SystemEventsReceiver : BroadcastReceiver() {
                     if (missed.size in 1..3) missed.forEach { c.notificationHelper.postReminder(it) } else c.notificationHelper.postOverdueSummary(missed.map { it.text })
                     finishedTimers.forEach { c.notificationHelper.postTimerDone(it.id, it.label) }
 
+                    if (action == Intent.ACTION_BOOT_COMPLETED || action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+                        com.jarvis.assistant.link.LinkService.startIfPaired(context)      // connectedDevice may be started from these broadcasts
+                    }
                     if ((action == Intent.ACTION_BOOT_COMPLETED || action == Intent.ACTION_MY_PACKAGE_REPLACED) && c.settings.flag(Keys.ISLAND_ENABLED, false)) {
                         // a foreground service that is not of a restricted type may be started from these broadcasts; the result is logged, not assumed
                         val r = try { c.islandSwitch.sync() } catch (e: Exception) { null }

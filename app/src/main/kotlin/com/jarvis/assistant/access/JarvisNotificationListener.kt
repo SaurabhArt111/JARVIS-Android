@@ -89,6 +89,7 @@ class JarvisNotificationListener : NotificationListenerService() {
             // Apps re-post the same notification for progress or grouping; only genuinely new text is worth saying.
             val changed = previous == null || previous.text != stored.info.text || previous.title != stored.info.title
             if (changed) announce(stored.info)
+            if (changed) com.jarvis.assistant.link.LinkMirror.onPosted(c, stored.info)     // JARVIS Link: show it on the PC when the user switched that on
         } catch (e: Exception) {
             c.appLog.w("Notifications", "ignored a notification (${e.javaClass.simpleName})")
         }

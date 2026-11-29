@@ -317,10 +317,23 @@ class AiGatewayTest {
         assertEquals(LlmErrorKind.AUTH, e.kind); assertFalse(e.userMessage.contains("SECRET"))
     }
 
+    @Test fun geminiUsesTheOpenAiCompatibleEndpointAndPicksTheNewestFlash() {
+        rig.set(Keys.GEMINI_API_KEY to "AIzaTEST", Keys.AI_MODE to "cloud", Keys.CHAT_PROVIDER to "gemini")
+        http.on("generativelanguage.googleapis.com/v1beta/openai/models", json(200, """{"data":[{"id":"models/gemini-2.5-flash"},{"id":"models/gemini-3.6-flash"},{"id":"models/gemini-3.6-flash-lite"},{"id":"models/text-embedding-004"}]}"""))
+            .on("generativelanguage.googleapis.com/v1beta/openai/chat/completions", oaiText("hello from gemini"))
+        assertEquals("hello from gemini", rig.chat())
+        val sent = http.requests.last { it.url.endsWith("/chat/completions") }
+        assertEquals("Bearer AIzaTEST", sent.headers["Authorization"])
+        assertTrue(String(sent.body!!).contains("\"model\":\"gemini-3.6-flash\""))
+        assertEquals("gemini", rig.gw.lastCall()!!.provider)
+    }
+
     // ================================================================================================ routing
     @Test fun defaultOrderAndOverrides() {
-        assertEquals(listOf("groq", "cohere", "openai", "ollama"), rig.gw.order(LlmRole.CHAT))
-        assertEquals(listOf("cohere", "groq", "openai", "ollama"), rig.gw.order(LlmRole.DECISION))
+        assertEquals(listOf("groq", "gemini", "cohere", "openrouter", "mistral", "deepseek", "cerebras", "together", "openai", "ollama"), rig.gw.order(LlmRole.CHAT))
+        assertEquals(listOf("cohere", "groq", "gemini", "openrouter", "mistral", "deepseek", "cerebras", "together", "openai", "ollama"), rig.gw.order(LlmRole.DECISION))
+        rig.set(Keys.PREFERRED_CLOUD to "gemini"); assertEquals("gemini", rig.gw.order(LlmRole.CHAT).first())
+        rig.set(Keys.PREFERRED_CLOUD to "auto")
         rig.set(Keys.CHAT_PROVIDER to "openai"); assertEquals("openai", rig.gw.order(LlmRole.AGENT).first())
         rig.set(Keys.DECISION_PROVIDER to "ollama"); assertEquals("ollama", rig.gw.order(LlmRole.DECISION).first())
         rig.set(Keys.AI_MODE to "cloud"); assertFalse("ollama" in rig.gw.order(LlmRole.CHAT))
