@@ -595,7 +595,7 @@
     <string name="island_cd_state">%1$s. %2$s</string>
     <string name="island_move_hint">Drag to move, lift to save</string>
     <string name="island_preview_text">This is how the island looks. You can drag it to a better spot.</string>
-    <string name="access_service_description">Lets JARVIS press Home, Back or Recents, open the notification shade, lock the screen or take a screenshot when you ask. It cannot see or read anything on your screen and receives no events from other apps.</string>
+    <string name="access_service_description">Lets JARVIS press Home, Back or Recents, open the notification shade, lock the screen or take a screenshot when you ask. If you allow it in JARVIS settings, it can also find a chat or group in WhatsApp and open it when you ask. It looks at the screen only during that one action, receives no events and saves nothing.</string>
     <string name="access_service_label">JARVIS shortcuts</string>
     <string name="assist_service_label">Jarvis Air</string>
     <string name="assist_tile_label">JARVIS</string>
@@ -642,7 +642,7 @@
     <string name="ui_island_hide_in_app_sub">The island steps aside when you are inside JARVIS itself</string>
     <string name="ui_contact_ai">AI name check for contacts</string>
     <string name="ui_contact_ai_sub">If speech recognition mishears a name, the AI sees only that name and the few similar contact names (no numbers) to correct it</string>
-    <string name="ui_perm_restricted">If a permission below is greyed out or says "Restricted setting", Android is blocking apps installed from a file. Open App info, tap the three-dot menu at the top right, choose "Allow restricted settings", then come back and grant the permission.</string>
+    <string name="ui_perm_restricted">If a permission below is greyed out or says \"Restricted setting\", Android is blocking apps installed from a file. Open App info, tap the three-dot menu at the top right, choose \"Allow restricted settings\", then come back and grant the permission.</string>
     <string name="ui_perm_open_app_info">Open App info</string>
     <string name="ui_perm_restricted_manual">Open Settings → Apps → JARVIS → ⋮ → Allow restricted settings</string>
 </resources>

@@ -117,6 +117,18 @@ class OfflineParser(
         if (R_READ_NOTIF.containsMatchIn(t)) return inv("read_notifications")
         R_REPLY.find(raw)?.let { m -> return inv("reply_notification", "app" to m.groupValues[1].trim(), "text" to m.groupValues[2].trim()) }
         // ---- reminders & notes
+        // v1.4.2: answer / hang up / reject the call, and the other volumes ("call volume to 80", "ring volume up")
+        if (R_CALL_TOP.containsMatchIn(t)) return inv("call_history", "focus" to "top")
+        if (R_CALL_MISSED.containsMatchIn(t)) return inv("call_history", "focus" to "missed")
+        if (R_CLEAR_RECENTS.matches(t)) return inv("navigate", "action" to "clear_recents")
+        if (R_ANSWER.matches(t)) return inv("call", "action" to "answer")
+        if (R_HANGUP.matches(t)) return inv("call", "action" to "hang_up")
+        R_STREAM_SET.matchEntire(t)?.let { m -> return inv("system", "action" to "volume_set", "stream" to com.jarvis.core.tools.impl.normStream(m.groupValues[1]), "value" to m.groupValues[2]) }
+        R_STREAM_STEP.matchEntire(t)?.let { m ->
+            val g = m.groupValues.drop(1).filter { it.isNotEmpty() }
+            val up = g.any { it in setOf("up", "increase", "raise", "louder") }
+            return inv("system", "action" to "volume_${if (up) "up" else "down"}", "stream" to com.jarvis.core.tools.impl.normStream(g.first { it.matches(Regex("call|ring|ringer|ringtone|alarm|notification|media|music|system")) }))
+        }
         if (organizer.related(raw)) return listOf(Step.Organize(raw))
         // ---- volume / brightness / mute
         if (R_TOGGLE_MUTE.matches(t)) return inv("system", "action" to "toggle_mute")
@@ -134,7 +146,7 @@ class OfflineParser(
             return inv("system", "action" to "${if (bright) "brightness" else "volume"}_${if (up) "up" else "down"}")
         }
         // ---- torch / DND
-        R_TORCH.matchEntire(t)?.let { m -> val on = (m.groupValues[1].ifEmpty { m.groupValues[2] }).ifEmpty { "on" } != "off"; return inv("system", "action" to if (on) "flashlight_on" else "flashlight_off") }
+        R_TORCH.matchEntire(t)?.let { m -> val w = m.groupValues.drop(1).firstOrNull { it.isNotEmpty() } ?: "on"; val on = w !in setOf("off", "close", "stop", "disable"); return inv("system", "action" to if (on) "flashlight_on" else "flashlight_off") }
         R_DND.matchEntire(t)?.let { m -> val on = (m.groupValues[1].ifEmpty { m.groupValues[2] }) != "off"; return inv("system", "action" to if (on) "dnd_on" else "dnd_off") }
         // ---- media
         if (R_NOW_PLAYING.containsMatchIn(t)) return inv("media", "action" to "now_playing")
@@ -164,6 +176,9 @@ class OfflineParser(
         // ---- calls & messages
         R_MSG1.matchEntire(raw)?.let { m -> return inv("message", "app" to m.groupValues[1].lowercase(), "to" to m.groupValues[2].trim(), "text" to m.groupValues[3].trim()) }
         R_MSG2.matchEntire(raw)?.let { m -> return inv("message", "app" to m.groupValues[1].lowercase(), "to" to m.groupValues[2].trim(), "text" to m.groupValues[3].trim()) }
+        // v1.4.5: open a WhatsApp chat / group (before "open <app>", which read "chhichhore group chat in whatsapp" as an app name)
+        R_WA_CHAT1.matchEntire(t)?.let { m -> val n = m.groupValues[1].trim(); if (n.isNotEmpty() && n !in WA_NOT_NAMES) return inv("open_chat", "name" to n, "group" to (Regex("\\bgroup\\b").containsMatchIn(t))) }
+        R_WA_CHAT2.matchEntire(t)?.let { m -> val n = m.groupValues[1].trim(); if (n.isNotEmpty() && n !in WA_NOT_NAMES) return inv("open_chat", "name" to n, "group" to (Regex("\\bgroup\\b").containsMatchIn(t))) }
         R_CALL.matchEntire(t)?.let { m -> val who = m.groupValues[1].trim(); if (who.isNotEmpty() && who !in setOf("me", "it", "back")) return inv("call", "contact" to who) }
         // ---- open / play / search
         R_OPEN.matchEntire(t)?.let { m ->
@@ -273,10 +288,18 @@ class OfflineParser(
         private val R_MUTE = r("""^(?:mute|silence)(?: (?:the )?(?:volume|sound|audio|phone))?$|^(?:volume|sound) mute$|^turn off (?:the )?(?:sound|volume)$""")
         private val R_UNMUTE = r("""^unmute(?: (?:the )?(?:volume|sound|audio))?$|^(?:volume|sound) unmute$|^turn on (?:the )?(?:sound|volume)$""")
         private val R_ADJUST = r("""^(?:adjust|change|modify|fix|control)\s+(?:the\s+|my\s+)?(volume|brightness|sound)$""")
+        private const val STREAMS = "(call|ring|ringer|ringtone|alarm|notification|media|music|system)"
+        private val R_CALL_TOP = r("""\b(?:who (?:do|did) i (?:call|talk to)(?: the)? most|most (?:called|frequent) (?:contacts?|people|person)|call (?:history|stats|statistics|analysis))\b""")
+        private val R_CALL_MISSED = r("""\b(?:missed calls?|who called me|did anyone call)\b""")
+        private val R_CLEAR_RECENTS = r("""^(?:please )?(?:clear|close|remove|kill)(?: all)?(?: my| the)? (?:recents?|recent apps|recent applications|background apps|all apps|apps in recents?|opened apps|open apps)(?: please)?$|^clear all$""")
+        private val R_ANSWER = r("""^(?:please )?(?:answer|pick up|pick|receive|accept|attend)(?: up)?(?: the| this| my)?(?: phone)?(?: call| phone)?(?: please)?$""")
+        private val R_HANGUP = r("""^(?:please )?(?:hang up|hangup|end|cut|disconnect|reject|decline|drop|stop)(?: up)?(?: the| this| my)?(?: phone)?(?: call)(?: please)?$|^(?:hang up|hangup|cut it|end it)$""")
+        private val R_STREAM_SET = r("""^(?:set |change |make |put |turn )?(?:the |my )?$STREAMS(?: volume| sound)?(?: to| at)?\s+(\d{1,3})\s*(?:%|percent)?$""")
+        private val R_STREAM_STEP = r("""^(?:turn |make )?(?:the |my )?$STREAMS (?:volume )?(up|down)$|^(increase|decrease|raise|lower|reduce) (?:the |my )?$STREAMS(?: volume)?$""")
         private val R_SET_LEVEL = r("""^(?:set )?(?:the )?(volume|brightness|sound)(?: to| at)?\s+(\d{1,3})\s*(?:%|percent)?$""")
         private val R_SET_LEVEL2 = r("""^(?:set|change|turn)\s+(?:the\s+)?(volume|brightness|sound)\s+(?:to|at)\s+(\d{1,3})""")
         private val R_LEVEL_STEP = r("""^(?:turn |make it |bring )?(?:the )?(?:volume|sound|brightness)\s+(up|down)$|^(increase|decrease|raise|lower|reduce)\s+(?:the )?(?:volume|sound|brightness)$|^(louder|quieter|brighter|dimmer)$""")
-        private val R_TORCH = r("""^(?:turn |switch )?(on|off)(?: the)? (?:flash ?light|torch)$|^(?:flash ?light|torch)(?: (on|off))?$""")
+        private val R_TORCH = r("""^(?:please )?(?:turn |switch |put )?(on|off|open|start|close|stop|enable|disable)(?: the| my)? (?:flash ?light|torch)$|^(?:flash ?light|torch)(?: (on|off))?$|^(?:please )?(?:turn|switch|put) (?:the |my )?(?:flash ?light|torch) (on|off)$""")
         private val R_DND = r("""^(?:turn |switch )?(on|off)(?: the)? (?:do not disturb|dnd|silent mode)$|^(?:do not disturb|dnd) (on|off)$""")
         private val R_NOW_PLAYING = r("""^(?:what(?:'s| is) playing|which song is (?:this|playing)|what song is (?:this|playing)|what(?:'s| is) this song)""")
         private val R_MEDIA = r("""^(play|pause|resume)(?: the)?(?: music| media| song| video)?$|^play pause$|^(pause|resume) (?:music|media|song|video)$""")
@@ -297,6 +320,12 @@ class OfflineParser(
         private val R_AI_MODE = r("""^(?:switch to|use|go|turn on|enable|set ai to)\s+(?:the\s+)?(local|offline|cloud|online|auto|automatic)(?: ai| mode| model)?$""")
         private val R_MIC_OFF = r("""^(?:turn off|switch off|disable|stop) (?:the |my )?(?:mic|microphone|listening)$|^stop listening$""")
         private val R_MIC_ON = r("""^(?:turn on|switch on|enable|start) (?:the |my )?(?:mic|microphone|listening)$|^start listening$""")
+        private const val WA = """(?:whats\s*app|wa)(?:\s+business)?"""
+        /** "open whatsapp chhichhore chat", "open whatsapp chat with priya", "open whatsapp group chhichhore" */
+        private val R_WA_CHAT1 = Regex("""^(?:open|show|go to|start)\s+(?:the\s+|my\s+)?$WA\s+(?:(?:chat|conversation)\s+(?:with|of|for)\s+|group\s+(?:chat\s+)?)?(?:the\s+)?(.+?)(?:\s+(?:group\s+)?(?:chat|group|conversation))?$""", RegexOption.IGNORE_CASE)
+        /** "open chhichhore group chat in whatsapp", "open my chat with priya on whatsapp" */
+        private val R_WA_CHAT2 = Regex("""^(?:open|show|go to)\s+(?:the\s+|my\s+)?(?:(?:chat|conversation)\s+with\s+)?(.+?)(?:\s+(?:group\s+)?(?:chat|group|conversation))?\s+(?:in|on)\s+$WA$""", RegexOption.IGNORE_CASE)
+        private val WA_NOT_NAMES = setOf("business", "web", "settings", "status", "camera", "app", "calls", "updates", "communities", "chats", "chat", "group")
         private val R_MSG1 = Regex("""^(?:send|write)\s+(?:a\s+)?(?:(whatsapp|telegram|sms|text)\s+)?(?:message\s+)?to\s+(.+?)\s+(?:saying|that says|:)\s*(.+)$""", RegexOption.IGNORE_CASE)
         private val R_MSG2 = Regex("""^(whatsapp|telegram|text|sms)\s+(.+?)\s+(?:saying|that says|:)\s*(.+)$""", RegexOption.IGNORE_CASE)
         private val R_CALL = r("""^(?:call|phone|dial|ring)\s+(.+)$""")

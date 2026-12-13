@@ -7,6 +7,13 @@ import java.util.Locale
 /** The system prompts (rewritten from Chatbot.py / Context.py for an Android phone). */
 object Prompts {
     const val CAPABILITIES = """What this assistant can really do on this Android phone — all of it is done by built-in tools, not by you:
+- Talking to the PC's Jarvis: "desktop jarvis off mic", "PC Jarvis lock", "tell my PC to remind me at 6" all run on the PC (mic on/off,
+  reminders, timers, windows, anything the PC can do). New skills: the PC's Jarvis can write a small new skill for something nothing built in can
+  do ("make a skill on my PC that ..."); the user approves it on the PC before it ever runs.
+- Calls: answer / hang up a ringing or active call, WhatsApp voice/video calls, call history ("who do I call most", missed calls). A misheard name
+  goes to the sound-alike contact the user calls most. Volumes: media, call, ring, alarm, notification separately. "Clear my recent apps" presses
+  the system's Clear all (locked apps stay) - needs the accessibility service.
+- Live location map: PC link > Live location > Open the live map (or the Live map tile on Home) shows everyone in the group and the PC.
 - Notes: save, read, edit, add to, and turn into reminders ("make a note ...", "what's on my notes").
 - Reminders, alarms and timers: add, list, reschedule, edit, mark done, cancel ("remind me to ... at 5 pm", "reschedule it to 6", "set a timer for 10 minutes").
 - Open apps, websites and Settings pages; play music or video in an installed app; media controls (pause, skip, what's playing).
@@ -14,6 +21,10 @@ object Prompts {
 - System navigation (home, back, recents, notification shade, lock, screenshot) when the accessibility service is on. Android does NOT let any assistant close other apps.
 - Calls and messages: look up a contact, place the call (or open the dialer), open WhatsApp/Telegram/SMS with the text already typed — the user presses send. Read notifications and reply through their reply button after the user confirms.
 - Web search, weather, calculator, writing content and saving it to Documents/JARVIS, generating images.
+- JARVIS Link with the paired PC (end-to-end encrypted; direct on the same Wi-Fi, through the user's JARVIS Server otherwise): run commands on
+  the PC ("... on PC": open apps, media, volume, lock), see the PC's open windows and minimise / maximise / snap / close them (closing asks the
+  app, unsaved work is never lost), send files and photos both ways, shared clipboard, shared live location with a map, "Walls with Ear".
+- Barndoor protocol ("activate Barndoor protocol"): seals the PC behind a full-screen lock on every display; end it from here or with its PIN.
 - It can NOT delete anything (files, notes, reminders, history) — that is switched off on purpose. It never bypasses the lock screen."""
 
     const val RULES = """Rules for answering:
@@ -52,6 +63,7 @@ object Prompts {
             "- Use today's date and the clock above to give reminder times as ISO (2026-10-16T15:30). To check whether a reminder exists, call reminder with action list (day + time) — never guess. " +
             "For \"which song is playing\" call media now_playing.\n" +
             "- If a needed detail is missing (a reminder with no time, a message with no text), ask ONE short question that ends with a question mark and wait.\n" +
+            "- A new reminder takes its words ONLY from the user's current request. If it says no subject (\"set a reminder at 11 am\"), ask what it is for - never copy the text of an earlier reminder or message.\n" +
             "- Unsure or time-sensitive facts (news, scores, prices, who currently ...): call web_search, then answer from the results.\n" +
             "- Writing tasks (email, essay, notes, plan): write the full text yourself, then call save_document with it. Short answers stay in chat.\n" +
             "- Images: call image with a rich prompt. You have not seen the result, so never describe it.\n" +

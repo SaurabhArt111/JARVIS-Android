@@ -52,14 +52,38 @@ class HomeScreen : Screen() {
         })
 
         // ---- orb: tap to talk
-        val orb = OrbView(activity).apply { setColors(pal.accent, pal.accent2, pal.err); contentDescription = s(R.string.home_talk) }
-        val orbBox = FrameLayout(activity).apply { addView(orb, FrameLayout.LayoutParams(ui.dp(150), ui.dp(150), Gravity.CENTER)) }
+        // v1.4.2: Settings › Appearance › Home orb - Classic (rings) or Phosphor (the GPU light ring, like the PC's Phosphor style)
+        // v1.4.3: any orb style - Classic, Phosphor (no background now), Particles, Glass or Aura
+        val style = app.settings.get("OrbStyle", "classic").lowercase()
+        val orb = com.jarvis.assistant.ui.kit.Orbs.create(activity, style, pal.accent, pal.accent2, pal.err, darkPage = pal.dark)
+        orb.view.contentDescription = s(R.string.home_talk)
+        val orbBox = FrameLayout(activity).apply {
+            val (w, h) = when (style) { "phosphor" -> 240 to 180; "classic" -> 170 to 170; else -> 190 to 180 }
+            addView(orb.view, FrameLayout.LayoutParams(ui.dp(w), ui.dp(h), Gravity.CENTER))
+            // a clear layer on top keeps "tap the orb to talk" whatever the orb does with touches
+            addView(android.view.View(activity).apply { isClickable = true; contentDescription = s(R.string.home_talk); setOnClickListener { talk() } }, FrameLayout.LayoutParams(MATCH, MATCH))
+            isClickable = true; setOnClickListener { talk() }
+        }
         orbBox.collectWhileAttached(app.engine.state) { orb.mode = it }
-        root.addView(ui.card(padV = 16, gap = 10) {
-            addView(orbBox, LinearLayout.LayoutParams(MATCH, ui.dp(160)))
+        root.addView(ui.card(padV = 18, gap = 12, radius = 28) {
+            addView(orbBox, LinearLayout.LayoutParams(MATCH, ui.dp(180)))
             addView(ui.row(10) {
                 addView(ui.button(s(R.string.home_talk), Ui.Kind.PRIMARY, "mic") { talk() }, LinearLayout.LayoutParams(0, WRAP, 1f))
                 addView(ui.button(s(R.string.home_type), Ui.Kind.GHOST, "message-circle") { open("chat") }, LinearLayout.LayoutParams(0, WRAP, 1f))
+            })
+            // JARVIS Live: the floating bar over other apps
+            addView(ui.row(12) {
+                setPadding(ui.dp(14), ui.dp(12), ui.dp(14), ui.dp(12))
+                background = ui.ripple(ui.rounded(com.jarvis.assistant.ui.kit.Themes.withAlpha(pal.accent, 22), 20, com.jarvis.assistant.ui.kit.Themes.withAlpha(pal.accent, 90)), 20)
+                isClickable = true; isFocusable = true
+                addView(ui.iconBadge("radio", pal.accent, 36))
+                addView(ui.column(gap = 2) {
+                    addView(ui.text(s(R.string.home_live), 15f, bold = true))
+                    if (com.jarvis.assistant.ui.kit.Ui.showDescriptions) addView(ui.muted(s(R.string.home_live_sub), 12.5f))
+                }, LinearLayout.LayoutParams(0, WRAP, 1f))
+                tooltipText = s(R.string.home_live_sub)
+                addView(ui.icon("chevron-right", 18, pal.muted))
+                setOnClickListener { com.jarvis.assistant.live.LiveBarService.show(activity) }
             })
         })
 
@@ -70,8 +94,9 @@ class HomeScreen : Screen() {
             pcCard.removeAllViews()
             val paired = app.linkStore.peers().firstOrNull()
             if (paired == null) {
-                pcCard.addView(ui.muted(s(R.string.link_pair_how), 13.5f))
-                pcCard.addView(ui.button(s(R.string.home_pair), Ui.Kind.PRIMARY, "link") { open("link") })
+                val pair = ui.button(s(R.string.home_pair), Ui.Kind.PRIMARY, "link") { open("link") }
+                ui.hint(pcCard, s(R.string.link_pair_how), pair, 13.5f)          // the Link page explains it again in full
+                pcCard.addView(pair)
                 return
             }
             val on = st.pc
@@ -81,8 +106,12 @@ class HomeScreen : Screen() {
                     addView(ui.text(paired.name, 16f, bold = true))
                     addView(ui.muted(if (on != null) s(if (on.route == "lan") R.string.link_route_lan else R.string.link_route_relay) else s(R.string.link_state_offline, paired.name), 13f))
                 }, LinearLayout.LayoutParams(0, WRAP, 1f))
-                addView(ui.icon("chevron-right", 18, pal.muted))
+                if (on != null) addView(ui.iconButton("more-vertical", s(R.string.sheet_title), pal.text, 20) {
+                    com.jarvis.assistant.link.PcSheet.show(activity, ui, app, viewScope) { open(it) }
+                }) else addView(ui.icon("chevron-right", 18, pal.muted))
                 isClickable = true; setOnClickListener { open("link") }
+                // v1.4.2: long press = the PC controls sheet
+                setOnLongClickListener { if (on != null) { com.jarvis.assistant.link.PcSheet.show(activity, ui, app, viewScope) { open(it) }; true } else false }
             })
             if (on != null) {
                 val p = on.presence
@@ -92,22 +121,64 @@ class HomeScreen : Screen() {
                 if (cpu != null && ram != null) bits += s(R.string.link_pc_cpu, cpu, ram)
                 (p["playing"] as? String)?.takeIf { it.isNotBlank() }?.let { bits += s(R.string.link_pc_playing, it) }
                 if (bits.isNotEmpty()) pcCard.addView(ui.muted(bits.joinToString(" · "), 13f))
-                val flow = com.jarvis.assistant.ui.kit.FlowLayout(activity, ui.dp(8))
-                fun act(label: String, icon: String, tool: String, args: Map<String, Any?>) = flow.addView(ui.button(label, Ui.Kind.GHOST, icon) {
+                // v1.4.1: an even 4 x 2 grid of quick tiles (icon + short label) instead of buttons that wrapped one per line
+                val tiles = ArrayList<android.view.View>()
+                fun pickFiles() {
+                    val pick = android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT).addCategory(android.content.Intent.CATEGORY_OPENABLE)
+                        .setType("*/*").putExtra(android.content.Intent.EXTRA_ALLOW_MULTIPLE, true)
+                    activity.launchForResult(pick) { _, data ->
+                        val uris = ArrayList<android.net.Uri>()
+                        data?.data?.let { uris += it }
+                        data?.clipData?.let { cd -> for (i in 0 until cd.itemCount) uris += cd.getItemAt(i).uri }
+                        if (uris.isEmpty()) return@launchForResult
+                        val send = android.content.Intent(activity, com.jarvis.assistant.link.ShareToPcActivity::class.java)
+                            .setAction(if (uris.size == 1) android.content.Intent.ACTION_SEND else android.content.Intent.ACTION_SEND_MULTIPLE)
+                            .addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        if (uris.size == 1) send.putExtra(android.content.Intent.EXTRA_STREAM, uris[0]) else send.putParcelableArrayListExtra(android.content.Intent.EXTRA_STREAM, uris)
+                        activity.startActivity(send)
+                    }
+                }
+                fun tile(label: String, icon: String, more: com.jarvis.assistant.link.PcMenus.Kind? = null, go: () -> Unit) {
+                    tiles += ui.column(gap = 6) {
+                        gravity = android.view.Gravity.CENTER_HORIZONTAL
+                        setPadding(ui.dp(2), ui.dp(10), ui.dp(2), ui.dp(8))
+                        background = ui.ripple(null, 16)
+                        isClickable = true; isFocusable = true; contentDescription = label
+                        addView(android.widget.FrameLayout(activity).apply {
+                            background = ui.rounded(com.jarvis.assistant.ui.kit.Themes.withAlpha(pal.accent, 30), 14)
+                            addView(ui.icon(icon, 20, pal.accent), android.widget.FrameLayout.LayoutParams(ui.dp(20), ui.dp(20), android.view.Gravity.CENTER))
+                        }, LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)))
+                        addView(ui.text(label, 11.5f, pal.text, maxLines = 2, center = true))
+                        setOnClickListener { go() }
+                        if (more != null) setOnLongClickListener { com.jarvis.assistant.link.PcMenus.open(activity, ui, app, viewScope, more, { open(it) }, { pickFiles() }); true }
+                        tooltipText = label
+                    }
+                }
+                fun act(label: String, icon: String, tool: String, args: Map<String, Any?>, more: com.jarvis.assistant.link.PcMenus.Kind? = null) = tile(label, icon, more) {
                     viewScope.launch { com.jarvis.assistant.link.LinkUi.received(activity, app.link.toolOnPc(tool, args).text) }
-                })
-                act(s(R.string.link_act_play), "play", "media", mapOf("action" to "toggle"))
-                act(s(R.string.link_act_vol_up), "volume-2", "system", mapOf("action" to "volume_up"))
-                act(s(R.string.link_act_lock), "lock", "system", mapOf("action" to "lock"))
-                flow.addView(ui.button(s(R.string.link_act_clip), Ui.Kind.GHOST, "clipboard") {
+                }
+                act(s(R.string.home_t_play), "play", "media", mapOf("action" to "toggle"), com.jarvis.assistant.link.PcMenus.Kind.MEDIA)
+                act(s(R.string.home_t_vol), "volume-2", "system", mapOf("action" to "volume_up"), com.jarvis.assistant.link.PcMenus.Kind.VOLUME)
+                act(s(R.string.home_t_lock), "lock", "system", mapOf("action" to "lock"), com.jarvis.assistant.link.PcMenus.Kind.POWER)
+                tile(s(R.string.home_t_clip), "clipboard", com.jarvis.assistant.link.PcMenus.Kind.CLIPBOARD) {
                     activity.startActivity(android.content.Intent(activity, com.jarvis.assistant.link.ShareToPcActivity::class.java).setAction(com.jarvis.assistant.link.ShareToPcActivity.ACTION_SEND_CLIPBOARD))
-                })
+                }
+                tile(s(R.string.home_t_file), "upload", com.jarvis.assistant.link.PcMenus.Kind.FILE) { pickFiles() }
+                tile(s(R.string.home_t_windows), "monitor", com.jarvis.assistant.link.PcMenus.Kind.WINDOWS) { com.jarvis.assistant.ui.link.LinkScreen.startTab = "control"; open("link") }
+                tile(s(R.string.home_t_barndoor), "shield", com.jarvis.assistant.link.PcMenus.Kind.BARNDOOR) { com.jarvis.assistant.ui.link.LinkScreen.startTab = "control"; open("link") }
+                tile(s(R.string.home_t_map), "map-pin", com.jarvis.assistant.link.PcMenus.Kind.MAP) { open("live_map") }
+                val grid = ui.column(gap = 2)
+                tiles.chunked(4).forEach { rowTiles ->
+                    grid.addView(ui.row(4) { rowTiles.forEach { addView(it, LinearLayout.LayoutParams(0, WRAP, 1f)) } }, LinearLayout.LayoutParams(MATCH, WRAP))
+                }
+                val flow = grid
                 pcCard.addView(flow, LinearLayout.LayoutParams(MATCH, WRAP))
             }
         }
         fillPc(app.link.status.value)
         pcCard.collectWhileAttached(app.link.status) { fillPc(it) }
         root.addView(pcCard)
+        root.addView(com.jarvis.assistant.link.Transfers.card(ui, app.link))
 
         // ---- today
         root.addView(ui.sectionHeader(s(R.string.home_today)))
@@ -135,13 +206,26 @@ class HomeScreen : Screen() {
 
         // ---- shortcuts
         root.addView(ui.sectionHeader(s(R.string.home_shortcuts)))
-        val tiles = com.jarvis.assistant.ui.kit.FlowLayout(activity, ui.dp(8))
-        listOf(
+        // two-column grid of tiles
+        val items = listOf(
             Triple(R.string.ui_tab_library, "folder", "library"), Triple(R.string.ui_tab_reminders, "bell", "reminders"),
             Triple(R.string.link_title, "smartphone", "link"), Triple(R.string.ui_set_ai, "cpu", "ai"), Triple(R.string.ui_perm_title, "shield", "permissions"),
-        ).forEach { (label, icon, page) -> tiles.addView(ui.button(s(label), Ui.Kind.GHOST, icon) { open(page) }) }
-        root.addView(tiles, LinearLayout.LayoutParams(MATCH, WRAP))
-        root.addView(ui.spacer(72))
+            Triple(R.string.ui_tab_settings, "settings", "settings"),
+        )
+        items.chunked(2).forEach { pair ->
+            root.addView(ui.row(10) {
+                pair.forEach { (label, icon, page) ->
+                    addView(ui.column(14, 14, 10) {
+                        background = ui.ripple(ui.glass(20), 20); isClickable = true; isFocusable = true; contentDescription = s(label)
+                        addView(ui.iconBadge(icon, pal.accent, 34))
+                        addView(ui.text(s(label), 14.5f, bold = true, maxLines = 1))
+                        setOnClickListener { open(page) }
+                    }, LinearLayout.LayoutParams(0, WRAP, 1f))
+                }
+                if (pair.size == 1) addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
+            }, LinearLayout.LayoutParams(MATCH, WRAP))
+        }
+        root.addView(ui.spacer(96)) // room for the floating navigation pill
         return ui.scroll(root)
     }
 

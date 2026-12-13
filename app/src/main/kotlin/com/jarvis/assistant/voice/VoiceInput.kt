@@ -16,6 +16,9 @@ import com.jarvis.core.util.JarvisLog
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 
 enum class VoiceError { NO_PERMISSION, UNAVAILABLE, NETWORK, NO_MATCH, BUSY, AUDIO, OTHER }
@@ -40,7 +43,7 @@ sealed class VoiceEvent {
  * "prefer on-device recognition" setting JARVIS asks for an on-device recogniser (Android 12+) and reports UNAVAILABLE if there isn't one, instead of silently going online.
  * JARVIS itself stores no audio.
  */
-class VoiceInput(context: Context, private val settings: Settings, private val log: JarvisLog = JarvisLog.None) {
+class VoiceInput(context: Context, private val settings: Settings, private val log: JarvisLog = JarvisLog.None, private val packs: VoicePackStore? = null) {
     private val ctx = context.applicationContext
 
     companion object {
@@ -55,9 +58,49 @@ class VoiceInput(context: Context, private val settings: Settings, private val l
         }
     }
 
-    fun isAvailable(): Boolean = SpeechRecognizer.isRecognitionAvailable(ctx)
+    fun isAvailable(): Boolean = offlineReady() || SpeechRecognizer.isRecognitionAvailable(ctx)
 
-    fun listenOnce(): Flow<VoiceEvent> = callbackFlow {
+    /** Jarvis' own recogniser (Moonshine, offline, ~0.2 s) is used when it is downloaded, the engine isn't set to "system" and the language is English. */
+    fun offlineReady(): Boolean = packs != null && settings.get(Keys.VOICE_ENGINE).ifBlank { "auto" }.lowercase() != "system" &&
+        settings.get(Keys.INPUT_LANGUAGE).ifBlank { "en" }.lowercase().startsWith("en") && packs.asrReady()
+
+    /**
+     * One request. The wake-word listener lets go of the microphone first (see [MicArbiter]) and takes it back afterwards.
+     *
+     * v1.3 (the "mic crashes JARVIS" bug): this flow NEVER throws. Before, an exception inside the offline recogniser (the microphone still held
+     * by the wake word, a model that failed to load, an AudioRecord that would not start) travelled up into whoever was listening - the assistant
+     * pill, the island chat, JARVIS Live - and, uncaught there, closed the app ("JARVIS keeps stopping"). Now every failure becomes
+     * [VoiceEvent.Failed], and when Jarvis' own recogniser can't run the phone's recogniser is tried once instead.
+     */
+    fun listenOnce(): Flow<VoiceEvent> = flow {
+        MicArbiter.acquireAwait()
+        try {
+            if (offlineReady()) {
+                var fallback = false
+                try {
+                    SherpaListener(ctx, packs!!, log).listenOnce().collect { e ->
+                        if (e is VoiceEvent.Failed && e.error in FALLBACK_ON) fallback = true else emit(e)
+                    }
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    log.w("Voice", "offline recogniser failed (${t.javaClass.simpleName}); using the phone's recogniser")
+                    fallback = true
+                }
+                if (fallback && SpeechRecognizer.isRecognitionAvailable(ctx)) emitAll(platformListen())
+                else if (fallback) emit(VoiceEvent.Failed(VoiceError.AUDIO, errorText(VoiceError.AUDIO)))
+            } else emitAll(platformListen())
+        } finally {
+            MicArbiter.release()
+        }
+    }.catch { t ->
+        log.w("Voice", "listening failed (${t.javaClass.simpleName})")
+        emit(VoiceEvent.Failed(VoiceError.OTHER, errorText(VoiceError.OTHER)))
+    }
+
+    private val FALLBACK_ON = setOf(VoiceError.UNAVAILABLE, VoiceError.BUSY, VoiceError.AUDIO)
+
+    private fun platformListen(): Flow<VoiceEvent> = callbackFlow {
         if (ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             trySend(VoiceEvent.Failed(VoiceError.NO_PERMISSION, errorText(VoiceError.NO_PERMISSION))); close(); return@callbackFlow
         }

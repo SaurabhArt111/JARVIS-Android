@@ -12,7 +12,6 @@ import com.jarvis.core.model.Requirement
 import com.jarvis.core.ports.PermState
 import com.jarvis.assistant.voice.ModelProgress
 import com.jarvis.core.settings.Keys
-import com.jarvis.core.wake.WakeModels
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
@@ -32,31 +31,35 @@ class WakePage : SettingsPage() {
             val battery = app.permissions.state(Requirement.BATTERY_OPTIMIZATION)
             link(s(R.string.ui_wake_battery), s(R.string.ui_wake_battery_sub), "battery", if (battery == PermState.GRANTED) s(R.string.ui_wake_battery_ok) else s(R.string.ui_wake_battery_no)) { activity.grant(Requirement.BATTERY_OPTIMIZATION) { host.rebuild() } }
         }
-        c.group(s(R.string.ui_wake_models), s(R.string.ui_wake_models_sub)) {
-            val installed = app.wakeModels.verified()
-            link(s(R.string.ui_wake_models), null, "download", if (installed) s(R.string.ui_wake_models_installed) else s(R.string.ui_wake_models_missing)) { showModels(installed) }
+        c.group(s(R.string.voice_pack_title), s(R.string.voice_pack_sub)) {
+            val installed = app.voicePacks.missing().isEmpty()
+            link(s(R.string.voice_pack_title), null, "download", if (installed) s(R.string.voice_pack_ready) else s(R.string.voice_pack_missing, app.voicePacks.missingMb())) { showModels(installed) }
+            choice(s(R.string.voice_engine), Keys.VOICE_ENGINE, listOf("auto" to s(R.string.voice_engine_auto), "system" to s(R.string.voice_engine_system)), "auto", s(R.string.voice_engine_sub))
+            choice(s(R.string.voice_tts), Keys.VOICE_TTS, listOf("auto" to s(R.string.voice_tts_auto), "system" to s(R.string.voice_tts_system)), "auto", s(R.string.voice_tts_sub))
         }
         c.group(s(R.string.ui_wake_detect), s(R.string.ui_wake_detect_note)) {
-            choice(s(R.string.ui_wake_engine), Keys.WAKE_ENGINE, listOf("auto" to s(R.string.ui_ai_auto), "openwakeword" to s(R.string.ui_wake_engine_oww), "speech" to s(R.string.ui_wake_engine_speech), "off" to s(R.string.ui_off)), "auto", s(R.string.ui_wake_engine_sub))
-            choice(s(R.string.ui_wake_sens), Keys.WAKE_SENSITIVITY, listOf("low" to s(R.string.ui_wake_sens_low), "medium" to s(R.string.ui_wake_sens_medium), "high" to s(R.string.ui_wake_sens_high), "max" to s(R.string.ui_wake_sens_max)), "medium", s(R.string.ui_wake_sens_sub))
+            choice(s(R.string.ui_wake_engine), Keys.WAKE_ENGINE, listOf("auto" to s(R.string.ui_ai_auto), "openwakeword" to s(R.string.voice_wake_jarvis), "speech" to s(R.string.ui_wake_engine_speech), "off" to s(R.string.ui_off)), "auto", s(R.string.ui_wake_engine_sub))
+            steps(s(R.string.ui_wake_sens), Keys.WAKE_SENSITIVITY, listOf("low" to s(R.string.ui_wake_sens_low), "medium" to s(R.string.ui_wake_sens_medium), "high" to s(R.string.ui_wake_sens_high), "max" to s(R.string.ui_wake_sens_max)), "medium", s(R.string.ui_wake_sens_sub))
+            segmented(s(R.string.wake_when), "WakeWhen", listOf("always" to s(R.string.wake_when_always), "screen_on" to s(R.string.wake_when_screen), "charging" to s(R.string.wake_when_charging)),
+                "always", s(R.string.wake_when_sub)) { com.jarvis.assistant.service.AssistantForegroundService.refresh(activity) }
             textRow(s(R.string.ui_wake_words), Keys.WAKE_WORDS, "jarvis", s(R.string.ui_wake_words_sub), { v -> if (v.split(',').any { it.trim().length in 1..1 }) s(R.string.ui_wake_words_bad) else null })
         }
     }
 
     private fun showModels(installed: Boolean) {
-        val mb = "%.1f".format(WakeModels.ALL.sumOf { it.approxBytes } / 1_000_000.0)
+        val mb = app.voicePacks.missingMb().toString()
         var job: Job? = null
         val dialog = Dialogs.show(activity, ui) { c, dismiss ->
-            c.addView(ui.title(s(R.string.ui_wake_models), 19f))
-            c.addView(ui.text(s(R.string.ui_wake_models_body, mb), 14.5f))
-            c.addView(ui.text(s(R.string.ui_wake_models_licence), 12.5f, ui.pal.muted))
+            c.addView(ui.title(s(R.string.voice_pack_title), 19f))
+            c.addView(ui.text(s(R.string.voice_pack_body, mb), 14.5f))
+            c.addView(ui.text(s(R.string.voice_pack_licence), 12.5f, ui.pal.muted))
             val status = ui.text(if (installed) s(R.string.ui_wake_models_installed) else s(R.string.ui_wake_models_missing), 13.5f, ui.pal.muted)
             c.addView(status)
             if (installed) {
                 c.addView(ui.button(s(R.string.ui_wake_models_remove), Ui.Kind.DANGER) {
                     dismiss()
                     Dialogs.confirm(activity, ui, s(R.string.ui_wake_models), s(R.string.ui_wake_models_remove_q), s(R.string.ui_wake_models_remove), danger = true) {
-                        app.wakeModels.deleteAll(); host.rebuild()
+                        app.voicePacks.deleteAll(); host.rebuild()
                     }
                 })
                 c.addView(ui.button(s(R.string.ui_wake_models_close), Ui.Kind.GHOST) { dismiss() })
@@ -65,7 +68,7 @@ class WakePage : SettingsPage() {
                 go = ui.button(s(R.string.ui_wake_models_download), Ui.Kind.PRIMARY) {
                     go.isEnabled = false; go.alpha = 0.5f
                     job = viewScope.launch {
-                        app.wakeDownloader.download().collect { p ->
+                        app.voicePacks.download().collect { p ->
                             when (p) {
                                 is ModelProgress.Downloading -> status.text = s(R.string.ui_wake_models_progress, p.fileName, p.index, p.count, if (p.total > 0) (p.bytes * 100 / p.total).toInt().coerceIn(0, 100) else 0)
                                 ModelProgress.Verifying -> status.text = s(R.string.ui_wake_models_verifying)
@@ -118,12 +121,21 @@ class IslandPage : SettingsPage() {
             link(s(R.string.ui_island_preview), s(R.string.ui_island_preview_sub), "play") { if (!IslandState.running || !app.islandSwitch.preview()) Toast.makeText(activity, s(R.string.ui_island_not_running), Toast.LENGTH_SHORT).show() }
         }
         c.group(s(R.string.ui_island_place), s(R.string.ui_island_place_note)) {
+            choice(s(R.string.island_style), Keys.ISLAND_STYLE, listOf("ring" to s(R.string.island_style_ring), "notch" to s(R.string.island_style_notch), "pill" to s(R.string.island_style_pill)), "ring", s(R.string.island_style_sub)) { sync() }
             choice(s(R.string.ui_island_position), Keys.ISLAND_POSITION, listOf("auto" to s(R.string.ui_island_pos_auto), "left" to s(R.string.ui_island_pos_left), "center" to s(R.string.ui_island_pos_center), "right" to s(R.string.ui_island_pos_right)), "auto", s(R.string.ui_island_position_sub)) { sync() }
             textRow(s(R.string.ui_island_offx), Keys.ISLAND_OFFSET_X, "0", s(R.string.ui_island_off_sub), range(-600, 600)) { sync() }
             textRow(s(R.string.ui_island_offy), Keys.ISLAND_OFFSET_Y, "0", s(R.string.ui_island_off_sub), range(-100, 400)) { sync() }
             textRow(s(R.string.ui_island_size), Keys.ISLAND_SIZE, "100", s(R.string.ui_island_size_sub), range(60, 160)) { sync() }
-            textRow(s(R.string.ui_island_collapse), Keys.ISLAND_COLLAPSE_SECONDS, "4", s(R.string.ui_island_collapse_sub), range(2, 20))
+            steps(s(R.string.ui_island_collapse), Keys.ISLAND_COLLAPSE_SECONDS, (2..20).map { "$it" to "$it s" }, "4", s(R.string.ui_island_collapse_sub))
+            flag(s(R.string.ui_island_follow), s(R.string.ui_island_follow_sub), Keys.ISLAND_FOLLOW_ROTATION, true) { sync() }
             link(s(R.string.ui_island_reset), null, "refresh-cw") { settings.set(Keys.ISLAND_OFFSET_X, null); settings.set(Keys.ISLAND_OFFSET_Y, null); settings.set(Keys.ISLAND_SIZE, null); sync(); host.rebuild() }
+        }
+        // v1.3: the ring hugs the camera lens; these fine-tune it on phones whose cutout information is off (watch it move while you type)
+        c.group(s(R.string.ui_ring_group), s(R.string.ui_ring_group_sub)) {
+            textRow(s(R.string.ui_ring_gap), Keys.ISLAND_RING_GAP, "3", s(R.string.ui_ring_gap_sub), range(0, 16)) { sync() }
+            textRow(s(R.string.ui_ring_x), Keys.ISLAND_RING_X, "0", s(R.string.ui_ring_shift_sub), range(-40, 40)) { sync() }
+            textRow(s(R.string.ui_ring_y), Keys.ISLAND_RING_Y, "0", s(R.string.ui_ring_shift_sub), range(-40, 40)) { sync() }
+            link(s(R.string.ui_ring_reset), null, "refresh-cw") { settings.set(Keys.ISLAND_RING_GAP, null); settings.set(Keys.ISLAND_RING_X, null); settings.set(Keys.ISLAND_RING_Y, null); sync(); host.rebuild() }
         }
         c.group(s(R.string.ui_island_behaviour)) {
             choice(
@@ -138,7 +150,7 @@ class IslandPage : SettingsPage() {
             ) { sync(); host.rebuild() }
             flag(s(R.string.ui_island_speak), s(R.string.ui_island_speak_sub), Keys.ISLAND_SPEAK, false)
             flag(s(R.string.ui_island_swipe_chat), s(R.string.ui_island_swipe_chat_sub), Keys.ISLAND_SWIPE_CHAT, true)
-            flag(s(R.string.ui_island_hide_in_app), s(R.string.ui_island_hide_in_app_sub), Keys.ISLAND_HIDE_IN_APP, true)
+            flag(s(R.string.ui_island_hide_in_app), s(R.string.ui_island_hide_in_app_sub), Keys.ISLAND_HIDE_IN_APP, false)
         }
     }
 
@@ -174,7 +186,7 @@ class LockPage : SettingsPage() {
         c.addView(ui.banner(s(R.string.ui_lock_honest), ui.pal.accent, "shield"))
         c.group(s(R.string.ui_lock_mode)) {
             flag(s(R.string.ui_lock_enable), s(R.string.ui_lock_enable_sub), Keys.LOCK_MODE_ENABLED, false)
-            choice(s(R.string.ui_lock_privacy), Keys.LOCK_PRIVACY, listOf("strict" to s(R.string.ui_lock_strict), "balanced" to s(R.string.ui_lock_balanced), "open" to s(R.string.ui_lock_open)), "strict", s(R.string.ui_lock_privacy_sub)) { host.rebuild() }
+            segmented(s(R.string.ui_lock_privacy), Keys.LOCK_PRIVACY, listOf("strict" to s(R.string.ui_lock_strict), "balanced" to s(R.string.ui_lock_balanced), "open" to s(R.string.ui_lock_open)), "strict", s(R.string.ui_lock_privacy_sub)) { host.rebuild() }
         }
         c.paragraph(when (settings.get(Keys.LOCK_PRIVACY, "strict").lowercase()) {
             "open" -> s(R.string.ui_lock_open_desc)

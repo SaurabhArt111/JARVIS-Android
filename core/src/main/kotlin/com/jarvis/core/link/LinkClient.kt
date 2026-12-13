@@ -30,9 +30,13 @@ data class LinkConfig(
     /** "192.168.1.20" or "192.168.1.20:47800", used when discovery is blocked (guest networks, some routers). */
     val manualAddress: String = "",
     val autoAcceptFiles: Boolean = true,
+    /** v1.4.6 "Anywhere": the PC's addresses on a private mesh network (Tailscale), as the PC reported them - tried when it isn't on this Wi-Fi. */
+    val anywhere: List<String> = emptyList(),
 )
 
-data class CmdResult(val ok: Boolean, val text: String, val kind: String = "action", val offline: Boolean = false)
+data class CmdResult(val ok: Boolean, val text: String, val kind: String = "action", val offline: Boolean = false,
+                     /** Extra fields of a tool result (e.g. lat / lon / acc of `location`). */
+                     val data: Map<String, Any?> = emptyMap())
 
 /** Where a received file goes; [finish] returns a short "where" text ("Downloads/JARVIS") or "" when it was discarded. */
 interface FileSink {
@@ -46,6 +50,8 @@ interface PcLink {
     fun connected(): Boolean
     fun pcName(): String
     suspend fun runOnPc(text: String, origin: String = "voice", timeoutMs: Long = 30_000): CmdResult
+    /** Barndoor protocol on the PC: "lock" | "unlock" | "status". */
+    suspend fun bandoor(action: String, timeoutMs: Long = 15_000): CmdResult = CmdResult(false, "The PC link can't do that.", "error")
 }
 
 /** What the PC may do on this phone, implemented by the app (engine, clipboard, contacts, MediaStore, presence, the Brain vault). */
@@ -59,6 +65,8 @@ interface LinkHost {
     fun presence(): Map<String, Any?>
     fun vault(): Vault?
     fun onEvent(event: String, data: Map<String, Any?>) {}
+    /** Walls with Ear (`ear_*`) and live location (`loc`) messages, docs/LINK_PROTOCOL.md §10-11. */
+    fun onMessage(type: String, m: Map<String, Any?>) {}
 }
 
 data class PeerStatus(val peer: LinkPeer, val online: Boolean, val route: String, val presence: Map<String, Any?>, val sinceMs: Long)
@@ -79,6 +87,9 @@ data class LinkStatus(
  * when the PC can't be reached, switches back to direct as soon as it can, and carries requests, clipboard, contacts, files and Brain sync.
  * The phone is always the one that dials (initiator on the LAN). All public functions are safe to call from any thread/coroutine.
  */
+/** The PC's Barndoor lock as last reported by the PC. */
+data class BandoorState(val locked: Boolean = false, val sinceMs: Long = 0L, val by: String = "", val hasPin: Boolean = false)
+
 class LinkClient(
     private val store: LinkStore,
     private val host: LinkHost,
@@ -89,6 +100,8 @@ class LinkClient(
     private val pcPort: Int = 47800,
     private val dial: (String, Int) -> WebSocketClient = { url, timeout -> WebSocketClient.connect(url, connectTimeoutMs = timeout) },
     private val nowMs: () -> Long = { System.currentTimeMillis() },
+    /** Called when the PC reports its "Anywhere" addresses, so the app can keep them for next time. */
+    private val onPcAddresses: (List<String>) -> Unit = {},
 ) : PcLink {
     companion object {
         const val CHUNK = 192 * 1024
@@ -113,6 +126,25 @@ class LinkClient(
 
     private val _status = MutableStateFlow(LinkStatus())
     val status: StateFlow<LinkStatus> = _status
+    /** The PC's Barndoor lock (pushed by the PC on connect and on every change). */
+    val bandoorState = MutableStateFlow(BandoorState())
+
+    /** v1.4.1: files on their way in either direction, for the progress bar and notification. Finished ones stay ~6 s so the UI can show "Sent". */
+    data class Transfer(val id: String, val name: String, val size: Long, val done: Long, val outgoing: Boolean,
+                        val state: String = "running", val text: String = "", val startedMs: Long = System.currentTimeMillis()) {
+        val fraction: Float get() = if (size <= 0) 0f else (done.toFloat() / size).coerceIn(0f, 1f)
+    }
+    private val _transfers = MutableStateFlow<Map<String, Transfer>>(emptyMap())
+    val transfers: StateFlow<Map<String, Transfer>> = _transfers
+    private var lastTick = 0L
+
+    private fun track(t: Transfer, force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && t.state == "running" && now - lastTick < 120 && t.done < t.size) return       // at most ~8 updates a second
+        lastTick = now
+        _transfers.value = (_transfers.value + (t.id to t)).filterValues { it.state == "running" || now - it.startedMs < 600_000 }
+        if (t.state != "running") scope.launch { delay(6_000); _transfers.value = _transfers.value - t.id }
+    }
     @Volatile private var active: Conn? = null
     private val pending = ConcurrentHashMap<String, CompletableDeferred<Map<String, Any?>>>()
     private val incoming = ConcurrentHashMap<String, Incoming>()
@@ -204,7 +236,7 @@ class LinkClient(
             if (conn == null) {
                 setState("idle")
                 waitKick(backoff)
-                backoff = (backoff * 2).coerceAtMost(60_000)
+                backoff = (backoff * 2).coerceAtMost(20_000)       // v1.4.4: at most 20 s between tries (the PC's beacon also triggers one at once)
             } else backoff = 2_000
         }
     }
@@ -232,6 +264,7 @@ class LinkClient(
         if (probe) discover(1200).filter { it.id == pc.id }.forEach { cands += it.address to it.port }
         parseAddress(pc.lastAddress)?.let { cands += it }
         parseAddress(cfg.manualAddress)?.let { cands += it }
+        cfg.anywhere.mapNotNull { parseAddress(it) }.forEach { cands += it }       // away from home: the PC over Tailscale, still end-to-end encrypted
         for ((addr, port) in cands) {
             setState("connecting")
             val c = openDirect(addr, port, LinkSession("I", store, expectPeer = pc.id)) ?: continue
@@ -301,6 +334,46 @@ class LinkClient(
             "timeout" -> "The PC didn't answer in time."
             else -> "Pairing failed ($r)."
         })
+    }
+
+    /**
+     * Step-by-step check of the way to the PC, in plain words, for the "Test connection" button: broadcast discovery, then a TCP connect to every known
+     * address (a timeout almost always means Windows Firewall, "refused" means JARVIS isn't running there), then the relay.
+     */
+    suspend fun diagnose(): List<Pair<Boolean, String>> = withContext(Dispatchers.IO) {
+        val out = ArrayList<Pair<Boolean, String>>()
+        val pc = store.peers().firstOrNull() ?: return@withContext listOf(false to "No PC is paired yet.")
+        val cfg = config()
+        if (connected()) out += true to "Connected to ${pcName()} (${active?.route ?: ""})."
+        val hit = discover(1500).firstOrNull { it.id == pc.id }
+        out += if (hit != null) true to "${pc.name} answered the network broadcast from ${hit.address}."
+        else false to "${pc.name} didn't answer the broadcast. Some routers block broadcasts - that's fine if an address below works."
+        val addrs = LinkedHashSet<Pair<String, Int>>()
+        hit?.let { addrs += it.address to it.port }
+        parseAddress(pc.lastAddress)?.let { addrs += it }
+        parseAddress(cfg.manualAddress)?.let { addrs += it }
+        cfg.anywhere.mapNotNull { parseAddress(it) }.forEach { addrs += it }
+        if (addrs.isEmpty()) out += false to "No address for ${pc.name} is known. Enter it under “PC address” (on the PC: Jarvis › Phone shows it)."
+        for ((a, port) in addrs) {
+            out += try {
+                java.net.Socket().use { it.connect(java.net.InetSocketAddress(a, port), 3000) }
+                true to "$a:$port accepts connections."
+            } catch (e: java.net.SocketTimeoutException) {
+                false to "$a:$port doesn't answer. Windows Firewall is probably blocking JARVIS: on the PC open Jarvis › Phone › “Allow through firewall”."
+            } catch (e: java.net.ConnectException) {
+                false to "$a:$port refused the connection: JARVIS isn't running on the PC, or its phone link is switched off."
+            } catch (e: java.net.NoRouteToHostException) {
+                false to "$a is not reachable from this network. Are the phone and the PC on the same Wi-Fi?"
+            } catch (e: Exception) {
+                false to "$a:$port: ${e.javaClass.simpleName}."
+            }
+        }
+        if (cfg.relayUrl.isNotBlank()) {
+            out += try { dial(cfg.relayUrl.trim(), 6000).close(); true to "The relay at ${cfg.relayUrl} is reachable." }
+            catch (e: Exception) { false to "The relay at ${cfg.relayUrl} isn't reachable (${e.message?.take(60) ?: e.javaClass.simpleName})." }
+        } else if (!connected()) out += false to "No relay is set, so away from this Wi-Fi the PC can't be reached."
+        kickNow()
+        out
     }
 
     fun unpair(peerId: String) {
@@ -403,7 +476,10 @@ class LinkClient(
         when (t) {
             "ping" -> c.send(mapOf("t" to "pong", "ts" to m["ts"]))
             "pong" -> {}
-            "presence" -> { c.presence = m - "t"; publish() }
+            "presence" -> {
+                c.presence = m - "t"; publish()
+                Json.list(m["addrs"])?.mapNotNull { Json.str(it) }?.filter { it.length in 7..60 }?.take(4)?.let { if (it != config().anywhere) onPcAddresses(it) }
+            }
             in RESULT_KEYS -> pending.remove("${RESULT_KEYS[t]}:${Json.str(m["id"]) ?: Json.str(m["fid"])}")?.complete(m)
             "cmd" -> {
                 val text = Json.str(m["text"])?.trim().orEmpty().take(2000)
@@ -417,7 +493,7 @@ class LinkClient(
             "tool" -> {
                 val res = if (!peer.allowControl) CmdResult(false, "Control from ${peer.name} is switched off on this phone.")
                 else try { host.runTool(Json.str(m["tool"]).orEmpty(), Json.obj(m["args"]).orEmpty(), peer) } catch (e: CancellationException) { throw e } catch (e: Exception) { CmdResult(false, "That failed on the phone.") }
-                c.send(mapOf("t" to "tool_result", "id" to m["id"], "ok" to res.ok, "text" to res.text))
+                c.send(res.data + mapOf("t" to "tool_result", "id" to m["id"], "ok" to res.ok, "text" to res.text))
             }
             "clip" -> Json.str(m["text"])?.take(100_000)?.takeIf { it.isNotEmpty() }?.let { host.setClipboard(it, peer); host.onEvent("clip", mapOf("text" to it.take(80))) }
             "contact" -> host.onContact(m - "t", peer)
@@ -430,6 +506,13 @@ class LinkClient(
             "file_done" -> onFileDone(c, m)
             "brain_manifest" -> onManifest(c, m)
             "brain_notes" -> onBrainNotes(m)
+            "ear_start", "ear_stop", "ear_ping", "ear_state", "ear_audio", "loc" -> host.onMessage(t, m)
+            "bandoor_state" -> {                                   // Barndoor protocol on the PC: an answer to our request, or a change pushed by the PC
+                bandoorState.value = BandoorState(Json.bool(m["locked"]) == true, Json.num(m["since"])?.toLong() ?: 0L, Json.str(m["by"]).orEmpty(), Json.bool(m["has_pin"]) == true)
+                Json.str(m["id"])?.let { pending.remove("bandoor:$it")?.complete(m) }
+                host.onMessage(t, m)
+            }
+            "cfg" -> host.onMessage(t, m)                          // the PC's server settings (relay / crash reports), over the encrypted link
             "bye" -> c.ws.close()
         }
     }
@@ -462,7 +545,27 @@ class LinkClient(
         if (!connected()) return CmdResult(false, "Your PC isn't connected right now.", offline = true)
         val id = UUID.randomUUID().toString().replace("-", "")
         val r = request(mapOf("t" to "tool", "id" to id, "tool" to tool, "args" to args), "tool:$id", timeoutMs) ?: return CmdResult(false, "Your PC didn't answer in time.")
-        return CmdResult(Json.bool(r["ok"]) == true, Json.str(r["text"]).orEmpty())
+        return CmdResult(Json.bool(r["ok"]) == true, Json.str(r["text"]).orEmpty(), data = r - setOf("t", "id", "ok", "text"))
+    }
+
+    /** Barndoor protocol: "lock" seals the PC behind its full-screen lock, "unlock" opens it, "status" asks. */
+    override suspend fun bandoor(action: String, timeoutMs: Long): CmdResult {
+        if (!connected()) return CmdResult(false, "Your PC isn't connected right now, so I can't reach the Barndoor protocol.", "error", offline = true)
+        val id = UUID.randomUUID().toString().replace("-", "")
+        val r = request(mapOf("t" to "bandoor", "id" to id, "action" to action), "bandoor:$id", timeoutMs) ?: return CmdResult(false, "Your PC didn't answer in time.", "error")
+        return CmdResult(Json.bool(r["ok"]) == true, Json.str(r["text"]).orEmpty(), if (Json.bool(r["ok"]) == true) "action" else "error")
+    }
+
+    // ---- ordered stream for Walls with Ear audio (one sender, so frames arrive in order)
+    private val outbound = kotlinx.coroutines.channels.Channel<Map<String, Any?>>(64, kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST)
+    private val outboundJob = scope.launch(Dispatchers.IO) {
+        for (m in outbound) { val c = active?.takeIf { it.session.state == LinkSession.State.OPEN } ?: continue; try { c.send(m) } catch (e: Exception) { } }
+    }
+
+    /** Sends one message on the secure link, in order with the other [post]ed ones. False when no PC is connected. */
+    fun post(obj: Map<String, Any?>): Boolean {
+        if (!connected()) return false
+        return outbound.trySend(obj).isSuccess
     }
 
     fun sendClipboard(text: String): Boolean = send(mapOf("t" to "clip", "text" to text.take(100_000)))
@@ -484,9 +587,11 @@ class LinkClient(
         val md = MessageDigest.getInstance("SHA-256")
         open().use { ins -> val b = ByteArray(1 shl 16); while (true) { val n = ins.read(b); if (n < 0) break; md.update(b, 0, n) } }
         val fid = UUID.randomUUID().toString().replace("-", "")
+        track(Transfer(fid, name, size, 0, true, text = "Waiting for ${pcName()}…"), force = true)
         val ans = request(mapOf("t" to "file_offer", "fid" to fid, "name" to name.take(120), "size" to size, "mime" to mime, "sha256" to LinkCrypto.hex(md.digest())), "accept:$fid", 90_000)
-            ?: return@withContext CmdResult(false, "The PC didn't answer.")
+            ?: return@withContext CmdResult(false, "The PC didn't answer.").also { track(Transfer(fid, name, size, 0, true, "failed", it.text), true) }
         if (Json.str(ans["t"]) != "file_accept") return@withContext CmdResult(false, "The PC declined the file" + (Json.str(ans["why"])?.let { ": $it" } ?: "") + ".")
+            .also { track(Transfer(fid, name, size, 0, true, "failed", it.text), true) }
         val saved = CompletableDeferred<Map<String, Any?>>()
         pending["saved:$fid"] = saved
         var sent = 0L
@@ -500,6 +605,7 @@ class LinkClient(
                 c.send(mapOf("t" to "file_chunk", "fid" to fid, "seq" to seq, "data" to LinkCrypto.b64(buf.copyOf(n))))
                 seq++; sent += n
                 onProgress(sent, size)
+                track(Transfer(fid, name, size, sent, true, text = if (c.route == "lan") "Same Wi-Fi · direct" else "Through the server · encrypted"))
                 if (c.route == "relay") delay(20)
                 if (n < CHUNK) break
             }
@@ -507,7 +613,8 @@ class LinkClient(
         c.send(mapOf("t" to "file_done", "fid" to fid))
         val res = withTimeoutOrNull(120_000) { saved.await() }
         pending.remove("saved:$fid")
-        if (res != null && Json.bool(res["ok"]) == true) CmdResult(true, "Sent $name to ${pcName()}.") else CmdResult(false, "The PC couldn't save $name.")
+        (if (res != null && Json.bool(res["ok"]) == true) CmdResult(true, "Sent $name to ${pcName()}.") else CmdResult(false, "The PC couldn't save $name."))
+            .also { track(Transfer(fid, name, size, if (it.ok) size else sent, true, if (it.ok) "done" else "failed", it.text), true) }
     }
 
     private fun onFileOffer(c: Conn, m: Map<String, Any?>) {
@@ -520,6 +627,7 @@ class LinkClient(
             return
         }
         incoming[fid] = Incoming(name, size, Json.str(m["sha256"]).orEmpty().lowercase(), sink, c)
+        track(Transfer(fid, name, size, 0, false, text = "From ${pcName()}"), force = true)
         host.onEvent("file", mapOf("state" to "receiving", "name" to name, "size" to size))
         c.send(mapOf("t" to "file_accept", "fid" to fid))
     }
@@ -539,6 +647,7 @@ class LinkClient(
         inc.sink.out.write(data)
         inc.digest.update(data)
         inc.seq++
+        track(Transfer(fid, inc.name, inc.size, inc.got, false, text = "From ${pcName()}"))
     }
 
     private fun onFileDone(c: Conn, m: Map<String, Any?>) {
@@ -547,6 +656,7 @@ class LinkClient(
         val ok = inc.got == inc.size && (inc.sha.isEmpty() || LinkCrypto.hex(inc.digest.digest()) == inc.sha)
         val where = try { inc.sink.finish(ok) } catch (e: Exception) { "" }
         val saved = ok && where.isNotEmpty()
+        track(Transfer(fid, inc.name, inc.size, inc.got, false, if (saved) "done" else "failed", if (saved) "Saved in $where" else "Couldn't save it"), true)
         host.onEvent("file", mapOf("state" to if (saved) "saved" else "failed", "name" to inc.name, "where" to where))
         c.send(mapOf("t" to "file_saved", "fid" to fid, "ok" to saved, "where" to if (saved) where else "checksum mismatch"))
     }

@@ -100,9 +100,10 @@ class AppContainer(val app: Application) {
     val appLauncher: AndroidAppLauncher by lazy { AndroidAppLauncher(app, activityStarter, appLog) }
     val device: AndroidDeviceControl by lazy { AndroidDeviceControl(app, appLog) }
     val islandSwitch: com.jarvis.assistant.platform.IslandSwitch by lazy { com.jarvis.assistant.platform.IslandSwitch(app, settings, permissions, appLog) }
-    val voice: com.jarvis.assistant.voice.VoiceInput by lazy { com.jarvis.assistant.voice.VoiceInput(app, settings, appLog) }
-    val wakeModels: com.jarvis.assistant.voice.WakeModelStore by lazy { com.jarvis.assistant.voice.WakeModelStore(app) }
-    val wakeDownloader: com.jarvis.assistant.voice.WakeModelDownloader by lazy { com.jarvis.assistant.voice.WakeModelDownloader(wakeModels, appLog) }
+    val voicePacks: com.jarvis.assistant.voice.VoicePackStore by lazy { com.jarvis.assistant.voice.VoicePackStore(app, settings, appLog) }
+    val voice: com.jarvis.assistant.voice.VoiceInput by lazy { com.jarvis.assistant.voice.VoiceInput(app, settings, appLog, voicePacks) }
+    /** The voice the user hears: Piper "Alan" (like the PC) when downloaded, Android's TTS otherwise. */
+    val jarvisSpeaker: com.jarvis.assistant.voice.JarvisSpeaker by lazy { com.jarvis.assistant.voice.JarvisSpeaker(app, settings, voicePacks, speaker, appLog) }
     val images: com.jarvis.assistant.ui.kit.ImageLoader by lazy { com.jarvis.assistant.ui.kit.ImageLoader(app, appLog) }
 
     @Volatile private var notifications: NotificationGateway? = null
@@ -115,7 +116,8 @@ class AppContainer(val app: Application) {
     val navigator: SystemNavigator get() = navigatorImpl ?: navigatorFallback
 
     // ---- network services (core)
-    private val http by lazy { JdkHttpClient() }
+    val http by lazy { JdkHttpClient() }
+    val extras: com.jarvis.assistant.link.PhoneExtrasImpl by lazy { com.jarvis.assistant.link.PhoneExtrasImpl(app, this) }
     val llm: DefaultLlmGateway by lazy { DefaultLlmGateway(settings, http, clock, appLog) }
 
     // ---- the ports, assembled
@@ -132,13 +134,18 @@ class AppContainer(val app: Application) {
             // delegating wrappers: the real gateways attach later (when the user enables the listener / accessibility service)
             notifications = DelegatingNotifications { notificationGateway },
             device = device,
-            navigator = object : SystemNavigator { override suspend fun perform(action: GlobalAction) = navigator.perform(action) },
+            navigator = object : SystemNavigator {
+                override suspend fun perform(action: GlobalAction) = navigator.perform(action)
+                override suspend fun clearRecents() = navigator.clearRecents()                 // v1.4.5: these two weren't passed on
+                override suspend fun openWhatsAppChat(name: String) = navigator.openWhatsAppChat(name)
+            },
             media = AndroidMediaGateway(app, activityStarter, appLauncher, appLog),
-            speaker = speaker, documents = documents, memory = memory,
+            speaker = jarvisSpeaker, documents = documents, memory = memory,
             web = DefaultWebSearch(http, settings, appLog), weather = OpenMeteoWeather(http, settings, appLog),
             images = DefaultImageService(http, settings, documents, scope, clock, appLog),
             control = control,
             contactChecker = com.jarvis.core.contacts.AiContactNameChecker(llm, appLog),
+            extras = extras,
         )
     }
 
@@ -157,16 +164,32 @@ class AppContainer(val app: Application) {
         com.jarvis.core.link.LinkClient(
             linkStore, com.jarvis.assistant.link.AndroidLinkHost(app, this), { linkConfig() }, scope, appLog,
             com.jarvis.assistant.link.AndroidLanDiscovery(app) { linkStore.identity },
+            onPcAddresses = { settings.set("LinkPcAnywhere", it.joinToString(",")) },      // v1.4.6: reach the PC away from home (Tailscale)
         )
     }
+
+    /**
+     * THE server URL (v1.3), any spelling: Settings › PC link › Server (also filled in by the PC over the encrypted link), else the build's
+     * JARVIS_SERVER_URL from JARVIS-Android/.env. "localhost" means the phone itself, so it is used only on the emulator (as 10.0.2.2).
+     */
+    fun serverUrl(): String {
+        val set = settings.get(com.jarvis.core.settings.Keys.LINK_RELAY_URL).trim().ifBlank { com.jarvis.assistant.BuildConfig.JARVIS_SERVER_URL.trim() }
+        if (!com.jarvis.core.net.ServerUrl.isLoopback(set)) return set
+        val emulator = android.os.Build.FINGERPRINT.contains("generic") || android.os.Build.HARDWARE.contains("ranchu") || android.os.Build.PRODUCT.contains("sdk")
+        return if (emulator) com.jarvis.core.net.ServerUrl.forEmulator(set) else ""
+    }
+
+    fun reportToken(): String = settings.get("CrashReportToken").ifBlank { com.jarvis.assistant.BuildConfig.JARVIS_REPORT_TOKEN }
+        .ifBlank { settings.get(com.jarvis.core.settings.Keys.LINK_RELAY_TOKEN) }.trim()
 
     fun linkConfig() = com.jarvis.core.link.LinkConfig(
         enabled = settings.flag(com.jarvis.core.settings.Keys.LINK_ENABLED, true),
         direct = settings.flag(com.jarvis.core.settings.Keys.LINK_DIRECT, true),
-        relayUrl = settings.get(com.jarvis.core.settings.Keys.LINK_RELAY_URL).trim(),
+        relayUrl = com.jarvis.core.net.ServerUrl.wsUrl(serverUrl()),
         relayToken = settings.get(com.jarvis.core.settings.Keys.LINK_RELAY_TOKEN).trim(),
         manualAddress = settings.get(com.jarvis.core.settings.Keys.LINK_MANUAL_ADDRESS).trim(),
         autoAcceptFiles = settings.flag(com.jarvis.core.settings.Keys.LINK_ACCEPT_FILES, true),
+        anywhere = if (settings.flag("LinkAnywhere", true)) settings.get("LinkPcAnywhere").split(',').map { it.trim() }.filter { it.isNotEmpty() } else emptyList(),
     )
 
     val engine: DefaultAssistantEngine by lazy {

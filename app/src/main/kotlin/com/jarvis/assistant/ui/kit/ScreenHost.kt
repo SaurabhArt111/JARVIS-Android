@@ -16,7 +16,10 @@ class ScreenHost(val activity: BaseActivity, private val tabs: List<Tab>, privat
 
     private val stack = ArrayList<Screen>()
     val root = FrameLayout(activity)
-    private val page = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+    /** Portrait: [column] only (top bar, content, bottom tabs). Landscape on a phone: a navigation rail beside [column], so the content keeps its height. */
+    private val page = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+    private val column = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+    private var rail = false
     private val topBar = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
     private val content = FrameLayout(activity)
     private val nav = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
@@ -29,11 +32,26 @@ class ScreenHost(val activity: BaseActivity, private val tabs: List<Tab>, privat
     val depth: Int get() = stack.size
 
     init {
-        page.addView(topBar, LinearLayout.LayoutParams(MATCH, WRAP))
-        page.addView(content, LinearLayout.LayoutParams(MATCH, 0, 1f))
-        page.addView(nav, LinearLayout.LayoutParams(MATCH, WRAP))
+        column.addView(topBar, LinearLayout.LayoutParams(MATCH, WRAP))
+        column.addView(content, LinearLayout.LayoutParams(MATCH, 0, 1f))
+        page.addView(column, LinearLayout.LayoutParams(0, MATCH, 1f))
+        arrangeNav()
         root.addView(page, FrameLayout.LayoutParams(MATCH, MATCH, Gravity.CENTER_HORIZONTAL))
         Edge.listen(root) { insets = it; applyInsets() }
+    }
+
+    /** Landscape on a phone (short screen): tabs become a rail on the side instead of a bar that eats a fifth of the height. */
+    private fun wantsRail(): Boolean {
+        val dm = activity.resources.displayMetrics
+        val hDp = dm.heightPixels / dm.density
+        return dm.widthPixels > dm.heightPixels && hDp < 600
+    }
+
+    private fun arrangeNav() {
+        rail = wantsRail()
+        (nav.parent as? ViewGroup)?.removeView(nav)
+        if (rail) page.addView(nav, 0, LinearLayout.LayoutParams(WRAP, MATCH))
+        else column.addView(nav, LinearLayout.LayoutParams(MATCH, WRAP))
     }
 
     // ------------------------------------------------------------------------------------------------ navigation
@@ -85,7 +103,8 @@ class ScreenHost(val activity: BaseActivity, private val tabs: List<Tab>, privat
     private fun render() {
         val s = current ?: return
         val ui = ui
-        root.setBackgroundColor(ui.pal.bg)
+        if (rail != wantsRail()) arrangeNav()
+        root.background = Themes.backdrop(ui.pal)
         content.removeAllViews()
         content.addView(s.buildView(), FrameLayout.LayoutParams(MATCH, MATCH))
         buildTopBar(s)
@@ -100,52 +119,63 @@ class ScreenHost(val activity: BaseActivity, private val tabs: List<Tab>, privat
         val ui = ui
         if (!s.topLevel && stack.size > 1) topBar.addView(ui.iconButton("chevron-left", "Back") { activity.onBackPressed() })
         else topBar.addView(View(activity), LinearLayout.LayoutParams(ui.dp(12), 1))
-        topBar.addView(ui.text(s.title(), 20f, bold = true, maxLines = 1).apply { (this as TextView).contentDescription = s.title() }, LinearLayout.LayoutParams(0, WRAP, 1f))
+        topBar.addView(ui.text(s.title(), 22f, bold = true, maxLines = 1).apply { (this as TextView).contentDescription = s.title() }, LinearLayout.LayoutParams(0, WRAP, 1f))
         s.actions().forEach { a -> topBar.addView(ui.iconButton(a.icon, a.description) { a.run() }) }
         topBar.minimumHeight = ui.dp(56)
     }
 
+    /**
+     * Floating "pill" navigation (v1.0): a glass capsule that hovers above the bottom edge (portrait) or a slim rail of round buttons (landscape).
+     * The selected tab is a gradient pill with its label; the others are icons only, so five tabs fit even at large font sizes.
+     */
     private fun buildNav(s: Screen) {
         nav.removeAllViews()
         val ui = ui
         if (!s.topLevel) { nav.visibility = View.GONE; return }
         nav.visibility = View.VISIBLE
-        nav.orientation = LinearLayout.VERTICAL
-        nav.setBackgroundColor(ui.pal.panel)
+        nav.orientation = if (rail) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+        nav.gravity = Gravity.CENTER
+        nav.background = null
 
-        val divider = ui.divider()
-        val itemsRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-
+        val capsule = LinearLayout(activity).apply {
+            orientation = if (rail) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            background = ui.glass(if (rail) 28 else 32, Themes.withAlpha(ui.pal.panel, 245))
+            elevation = ui.dpf(10f)
+            setPadding(ui.dp(6), ui.dp(6), ui.dp(6), ui.dp(6))
+        }
         tabs.forEach { t ->
             val sel = stack.firstOrNull()?.id == t.id
-            val tint = if (sel) ui.pal.accent else ui.pal.muted
-            val iconBg = if (sel) ui.rounded(Themes.withAlpha(ui.pal.accent, 35), 16) else null
-
+            val tint = if (sel) ui.pal.onAccent else ui.pal.muted
             val item = LinearLayout(activity).apply {
-                orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
-                setPadding(0, ui.dp(6), 0, ui.dp(6)); minimumHeight = ui.dp(52)
-                background = ui.ripple(null, 12); isClickable = true; isFocusable = true
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER
+                minimumHeight = ui.dp(48); minimumWidth = ui.dp(48)
+                setPadding(ui.dp(if (sel && !rail) 16 else 12), 0, ui.dp(if (sel && !rail) 18 else 12), 0)
+                background = if (sel) ui.ripple(ui.gradient(24), 24) else ui.ripple(null, 24)
+                isClickable = true; isFocusable = true
                 contentDescription = t.label + if (sel) ", selected" else ""
-
-                val iconBox = FrameLayout(activity).apply {
-                    setPadding(ui.dp(16), ui.dp(4), ui.dp(16), ui.dp(4))
-                    if (iconBg != null) background = iconBg
-                    addView(ui.icon(t.icon, 22, tint))
-                }
-                addView(iconBox)
-                addView(ui.text(t.label, 11f, tint, bold = sel).apply { setPadding(0, ui.dp(2), 0, 0) })
+                addView(ui.icon(t.icon, 22, tint))
+                if (sel && !rail) addView(ui.text(t.label, 13f, tint, bold = true, maxLines = 1).apply { setPadding(ui.dp(8), 0, 0, 0) })
                 setOnClickListener { openTab(t.id) }
             }
-            itemsRow.addView(item, LinearLayout.LayoutParams(0, WRAP, 1f))
+            val lp = if (rail) LinearLayout.LayoutParams(ui.dp(52), ui.dp(52)).apply { setMargins(0, ui.dp(3), 0, ui.dp(3)) }
+                     else LinearLayout.LayoutParams(WRAP, ui.dp(48)).apply { setMargins(ui.dp(2), 0, ui.dp(2), 0) }
+            capsule.addView(item, lp)
         }
+        nav.addView(capsule, LinearLayout.LayoutParams(WRAP, WRAP))
+    }
 
-        nav.addView(divider, LinearLayout.LayoutParams(MATCH, ui.dp(1)))
-        nav.addView(itemsRow, LinearLayout.LayoutParams(MATCH, WRAP))
+    /** v1.1: a floating PILL island sits below the status bar and would cover the title, so the page starts lower while it is shown in the app. */
+    private fun islandRoom(): Int {
+        val s = activity.container.settings
+        if (!topInsetEnabled || !s.flag(com.jarvis.core.settings.Keys.ISLAND_ENABLED, false) || s.flag(com.jarvis.core.settings.Keys.ISLAND_HIDE_IN_APP, false)) return 0
+        return if (s.get(com.jarvis.core.settings.Keys.ISLAND_STYLE, "ring").equals("pill", true) && !rail) ui.dp(40) else 0
     }
 
     private fun applyInsets() {
         val ui = ui
-        val i = if (topInsetEnabled) insets else insets.copy(top = 0)
+        val i0 = if (topInsetEnabled) insets else insets.copy(top = 0)
+        val i = i0.copy(top = i0.top + islandRoom())
         val screenW = activity.resources.displayMetrics.widthPixels
         val maxW = ui.dp(720)
         val availW = screenW - i.left - i.right
@@ -154,9 +184,15 @@ class ScreenHost(val activity: BaseActivity, private val tabs: List<Tab>, privat
         root.setPadding(i.left, 0, i.right, 0)
         topBar.setPadding(ui.dp(4), i.top, ui.dp(4), 0)
         val imeUp = i.imeBottom > i.bottom
-        nav.visibility = if (current?.topLevel == true && !imeUp) View.VISIBLE else View.GONE
-        nav.setPadding(0, 0, 0, i.bottom)
-        content.setPadding(0, if (current?.ownHeader == true) i.top else 0, 0, if (current?.topLevel == true && !imeUp) 0 else maxOf(i.bottom, i.imeBottom))
+        val tabsShown = current?.topLevel == true && !imeUp
+        nav.visibility = if (tabsShown) View.VISIBLE else View.GONE
+        if (rail) {
+            nav.setPadding(ui.dp(10), i.top, ui.dp(4), i.bottom)                      // rail: clear of the status bar and the gesture bar
+            content.setPadding(0, if (current?.ownHeader == true) i.top else 0, 0, maxOf(i.bottom, i.imeBottom))
+        } else {
+            nav.setPadding(ui.dp(16), ui.dp(6), ui.dp(16), i.bottom + ui.dp(10))      // floating pill: always above the gesture handle
+            content.setPadding(0, if (current?.ownHeader == true) i.top else 0, 0, if (tabsShown) 0 else maxOf(i.bottom, i.imeBottom))
+        }
         page.requestLayout()
     }
 }

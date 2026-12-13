@@ -28,11 +28,30 @@ import com.jarvis.core.ports.PermState
  */
 class AssistantActivity : BaseActivity(), SheetHooks, PageOpener {
     private lateinit var host: ScreenHost
+    private var pill: AssistPill? = null
+    private val pillScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (handOverToLockScreen()) { finish(); return }
+        // v1.1: long press on Power / Home opens only the listening pill (no sheet, no dimmed background). Settings › Assistant › "Style" brings the sheet back.
+        if (!intent.getBooleanExtra(EXTRA_SHEET, false) && container.settings.get(ASSIST_STYLE, "pill") == "pill") {
+            window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            // v1.4.1: BaseActivity paints the window with the app colour; the pill must float over whatever is on screen (the long-press-Home
+            // assistant opened on a solid dark page while the in-app pill was see-through - this was the difference)
+            seeThrough = true
+            window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT))
+            val p = AssistPill(this, container, pillScope, onDismiss = { finish() }, onFullChat = { openSheet() })
+            pill = p
+            setContentView(p.root())
+            setBackEnabled(true)
+            p.start()
+            return
+        }
+        showSheet(listen = intent.getBooleanExtra(EXTRA_LISTEN, false))
+    }
 
+    private fun showSheet(listen: Boolean) {
         val screenH = resources.displayMetrics.heightPixels
         val sheet = FrameLayout(this).apply {
             val radius = ui.dpf(24f)
@@ -55,19 +74,34 @@ class AssistantActivity : BaseActivity(), SheetHooks, PageOpener {
         setContentView(scrim)
         setBackEnabled(true)
         host.openTab("chat")
-        if (intent.getBooleanExtra(EXTRA_LISTEN, false) && container.permissions.state(Requirement.MICROPHONE) == PermState.GRANTED) {
+        if (listen && container.permissions.state(Requirement.MICROPHONE) == PermState.GRANTED) {
             window.decorView.post { (host.current as? ChatScreen)?.startListeningNow() }
         }
     }
 
+    /** "+" / "Full chat" on the pill: the chat sheet, in THIS activity. v1.4.2: it used to start a new instance of this singleTop activity,
+     *  which Android handed back to this one (the pill restarted) and then finish() closed everything - so "+" seemed to do nothing. */
+    private fun openSheet() {
+        val p = pill ?: return
+        p.stop()
+        pill = null
+        seeThrough = false
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+        window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT))
+        showSheet(listen = false)
+    }
+
+    override fun onDestroy() { pill?.stop(); pillScope.coroutineContext[kotlinx.coroutines.Job]?.cancel(); super.onDestroy() }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent); setIntent(intent)
+        pill?.let { it.start(); return }
         if (intent.getBooleanExtra(EXTRA_LISTEN, false) && container.permissions.state(Requirement.MICROPHONE) == PermState.GRANTED) (host.current as? ChatScreen)?.startListeningNow()
     }
 
     override fun onResume() { super.onResume(); if (::host.isInitialized) host.onActivityResumed() }
     override fun onThemeOrSizeChanged() { if (::host.isInitialized) host.rebuild() }
-    override fun onBackRequested(): Boolean = ::host.isInitialized && host.back()
+    override fun onBackRequested(): Boolean = if (pill != null) { finish(); true } else ::host.isInitialized && host.back()
     override fun onStop() { super.onStop(); if (!isChangingConfigurations) finish() }   // a transient sheet: leaving it closes it
 
     // ---- SheetHooks
@@ -91,6 +125,8 @@ class AssistantActivity : BaseActivity(), SheetHooks, PageOpener {
 
     companion object {
         const val EXTRA_LISTEN = "com.jarvis.assistant.extra.LISTEN"
+        const val EXTRA_SHEET = "com.jarvis.assistant.extra.SHEET"
+        const val ASSIST_STYLE = "AssistStyle"            // pill (default) | sheet
         const val LOCK_ACTIVITY = "com.jarvis.assistant.lock.LockScreenActivity"
     }
 }

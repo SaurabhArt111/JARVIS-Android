@@ -31,11 +31,29 @@ enum class IslandPosition {
 
 enum class IslandAnchor { LEFT, CENTER, RIGHT }
 
+/**
+ * How the resting island looks (v1.1, setting IslandStyle):
+ *  - RING  short glowing arcs on both sides of the punch-hole camera, nothing above or below it ("JARVIS is on"); it becomes the full island
+ *          as soon as something happens. Needs a camera cutout; without one it behaves like PILL.
+ *  - NOTCH a black notch hanging from the top edge (rounded bottom corners only), widened around the camera.
+ *  - PILL  the floating black pill (the original look).
+ */
+enum class IslandShape {
+    RING, NOTCH, PILL;
+    companion object {
+        fun fromSetting(v: String?): IslandShape = values().firstOrNull { it.name.equals(v?.trim(), ignoreCase = true) } ?: RING
+    }
+}
+
 /** Where the placement came from: the display cutout, the user's explicit choice, or the built-in top-centre default. */
 enum class IslandSource { CUTOUT, SETTING, FALLBACK }
 
 /** The user's choices from Settings (position, offsets in dp, size in percent). */
-data class IslandConfig(val position: IslandPosition = IslandPosition.AUTO, val offsetXdp: Float = 0f, val offsetYdp: Float = 0f, val sizePercent: Int = 100)
+data class IslandConfig(val position: IslandPosition = IslandPosition.AUTO, val offsetXdp: Float = 0f, val offsetYdp: Float = 0f, val sizePercent: Int = 100,
+                        /** Keep the island where it physically is (at the camera / where the user put it) when the screen rotates. */
+                        val followDevice: Boolean = true, val shape: IslandShape = IslandShape.PILL,
+                        /** v1.3 ring calibration: gap between the lens and the arcs (dp), and a fine shift (dp) when a phone reports its camera off-centre. */
+                        val ringGapDp: Float = 3f, val ringNudgeXdp: Float = 0f, val ringNudgeYdp: Float = 0f)
 
 data class IslandInputs(
     /** Size of the window the island lives in (current window bounds, so folding and split-screen are handled). */
@@ -53,6 +71,8 @@ data class IslandInputs(
     val expanded: Boolean = false,
     val compact: SizeDp = SizeDp(168f, 36f),
     val expandedSize: SizeDp = SizeDp(340f, 168f),
+    /** v1.3: bounds of the cutout PATH (DisplayCutout.getCutoutPath, API 31+) - the real punch-hole outline, often much tighter than the bounding rect. */
+    val lenses: List<RectPx> = emptyList(),
 )
 
 /**
@@ -85,7 +105,92 @@ object IslandGeometry {
     private const val CENTER_BAND = 0.12f      // cutout centre within 12 % of the middle of the screen counts as "centred"
     private const val MIN_TOUCH_DP = 48f
 
-    fun place(i: IslandInputs): IslandPlacement {
+    /**
+     * The camera lens inside a cutout: the cutout-path bounds when Android gives them (and they sit inside the cutout), otherwise a circle estimated
+     * from the bounding rect - its diameter is the SHORT side, and a rect that is much taller than wide hangs from the top edge, so the lens sits at
+     * its bottom. A wide rect is a notch (not a hole): then the whole rect is used.
+     */
+    fun lensOf(cutout: RectPx, lenses: List<RectPx> = emptyList()): RectPx {
+        lenses.firstOrNull { it.width > 0 && it.height > 0 && it.centerX >= cutout.left && it.centerX <= cutout.right && it.centerY >= cutout.top && it.centerY <= cutout.bottom }
+            ?.let { l -> val d = min(l.width, l.height); return RectPx((l.centerX - d / 2f).roundToInt(), (l.centerY - d / 2f).roundToInt(), (l.centerX - d / 2f).roundToInt() + d, (l.centerY - d / 2f).roundToInt() + d) }
+        val w = cutout.width; val h = cutout.height
+        if (w > h * 2) return cutout                                          // a notch
+        val d = min(w, h)
+        val cx = cutout.centerX
+        val cy = if (h > w * 1.2f) cutout.bottom - d / 2f else cutout.centerY
+        val l = (cx - d / 2f).roundToInt(); val t = (cy - d / 2f).roundToInt()
+        return RectPx(l, t, l + d, t + d)
+    }
+
+    fun place(i: IslandInputs): IslandPlacement =
+        if (i.config.followDevice && i.rotation in 1..3 && i.displayWidth > 0 && i.displayHeight > 0) placeFollowingDevice(i) else placeUpright(i)
+
+    /**
+     * Rotated screen: work out the placement in the phone's natural (portrait) orientation - where the camera and the user's chosen spot really are - and turn
+     * it with the screen, so the island stays at the same physical place: in landscape it is a vertical pill on the camera's edge. When it opens, the card
+     * appears upright beside it (readable), and shrinks back into the pill.
+     */
+    private fun placeFollowingDevice(i: IslandInputs): IslandPlacement {
+        val r = i.rotation
+        val w = i.displayWidth; val h = i.displayHeight
+        val w0 = if (r == 2) w else h                   // natural width / height
+        val h0 = if (r == 2) h else w
+        val toNat: (RectPx) -> RectPx = { c ->
+            when (r) {
+                1 -> RectPx(w0 - c.bottom, c.left, w0 - c.top, c.right)
+                3 -> RectPx(c.top, h0 - c.right, c.bottom, h0 - c.left)
+                else -> RectPx(w0 - c.right, h0 - c.bottom, w0 - c.left, h0 - c.top)
+            }
+        }
+        val fromNat: (RectPx) -> RectPx = { n ->
+            when (r) {
+                1 -> RectPx(n.top, w0 - n.right, n.bottom, w0 - n.left)
+                3 -> RectPx(h0 - n.bottom, n.left, h0 - n.top, n.right)
+                else -> RectPx(w0 - n.right, h0 - n.bottom, w0 - n.left, h0 - n.top)
+            }
+        }
+        val si = i.safeInsets
+        val natIns = when (r) {
+            1 -> InsetsPx(left = si.bottom, top = si.left, right = si.top, bottom = si.right)
+            3 -> InsetsPx(left = si.top, top = si.right, right = si.bottom, bottom = si.left)
+            else -> InsetsPx(left = si.right, top = si.bottom, right = si.left, bottom = si.top)
+        }
+        val nat = placeUpright(i.copy(displayWidth = w0, displayHeight = h0, rotation = 0, statusBarHeight = natIns.top, safeInsets = natIns,
+            cutouts = i.cutouts.map(toNat), expanded = false))
+        val d = if (i.density.isFinite() && i.density > 0f) i.density else 1f
+        fun dp(v: Float) = (v * d).roundToInt()
+        val pill = fromNat(nat.bounds)
+        val keep = nat.keepOut.map(fromNat)
+        val anchor = when (r) { 1 -> IslandAnchor.LEFT; 3 -> IslandAnchor.RIGHT; else -> IslandAnchor.CENTER }
+        val why = nat.reason + "; kept at the same physical place after rotating the screen"
+        if (!i.expanded) return IslandPlacement(pill.left, pill.top, pill.width, pill.height, anchor, nat.source, why, hitRect(pill, dp(MIN_TOUCH_DP), w, h), keep)
+
+        val margin = dp(8f); val gap = dp(6f)
+        val scale = i.config.sizePercent.coerceIn(60, 160) / 100f
+        val minX = si.left + margin; val maxR = w - si.right - margin
+        val minY = si.top + margin; val maxB = h - si.bottom - margin
+        val ew = min(dp(i.expandedSize.width * scale), max(maxR - minX, 1))
+        val eh = min(dp(i.expandedSize.height * scale), max(maxB - minY, 1))
+        val (ex, ey) = when (r) {
+            1 -> (pill.right + gap) to (pill.centerY - eh / 2f).roundToInt()
+            3 -> (pill.left - gap - ew) to (pill.centerY - eh / 2f).roundToInt()
+            else -> (pill.centerX - ew / 2f).roundToInt() to (pill.top - gap - eh)
+        }
+        val x = clampRange(ex, minX, maxR - ew); val y = clampRange(ey, minY, maxB - eh)
+        val card = RectPx(x, y, x + ew, y + eh)
+        val clipped = i.cutouts.mapNotNull { clip(it, w, h) }
+        return IslandPlacement(x, y, ew, eh, anchor, nat.source, "$why; opened beside it", hitRect(card, dp(MIN_TOUCH_DP), w, h), keepOutFor(card, clipped, gap))
+    }
+
+    /** A drag on the rotated screen, turned into the natural orientation (where offsets are stored). */
+    fun toNaturalDelta(rotation: Int, dx: Int, dy: Int): Pair<Int, Int> = when (rotation) {
+        1 -> -dy to dx
+        2 -> -dx to -dy
+        3 -> dy to -dx
+        else -> dx to dy
+    }
+
+    private fun placeUpright(i: IslandInputs): IslandPlacement {
         val d = if (i.density.isFinite() && i.density > 0f) i.density else 1f
         fun dp(v: Float) = (v * d).roundToInt()
         val w = i.displayWidth
@@ -205,7 +310,31 @@ object IslandGeometry {
             }
         }
 
-        val compactPlacement = IslandPlacement(x, y, cw, ch, anchor, source, reason, hitRect(rect, dp(MIN_TOUCH_DP), w, h), keepOutFor(rect, valid, gap))
+        var compactPlacement = IslandPlacement(x, y, cw, ch, anchor, source, reason, hitRect(rect, dp(MIN_TOUCH_DP), w, h), keepOutFor(rect, valid, gap))
+        // ---- v1.1 shapes. RING: a tight frame around the camera (the view draws only two side arcs). NOTCH: hangs from the top edge.
+        if (cfg.position == IslandPosition.AUTO && cfg.shape == IslandShape.RING && primary != null && !landscape) {
+            // v1.3: hug the LENS, not the cutout's bounding rectangle. Many phones (Xiaomi / Redmi / POCO among them) report a bounding rect that is
+            // far bigger than the punch hole - often the full status-bar height - so the arcs floated a long way from the camera.
+            val lens = lensOf(primary, i.lenses)
+            val pad = dp(cfg.ringGapDp.coerceIn(0f, 16f)) + dp(3f)        // gap to the lens + arc thickness
+            val rw = lens.width + 2 * pad
+            val cxL = lens.centerX + dp(cfg.ringNudgeXdp.coerceIn(-40f, 40f))
+            val cyL = lens.centerY + dp(cfg.ringNudgeYdp.coerceIn(-40f, 40f))
+            val rx = (cxL - rw / 2f).roundToInt()
+            val ry = max(0, (cyL - rw / 2f).roundToInt())
+            val ring = RectPx(rx, ry, rx + rw, ry + rw)
+            val ringPlacement = IslandPlacement(rx, ry, rw, rw, IslandAnchor.CENTER, IslandSource.CUTOUT, "a ring around the camera cutout",
+                hitRect(ring, dp(MIN_TOUCH_DP), w, h), listOf(primary))
+            if (!i.expanded) return ringPlacement
+            compactPlacement = compactPlacement.copy(anchor = IslandAnchor.CENTER, x = (primary.centerX - cw / 2f).roundToInt().let { clampRange(it, minX, maxRight - cw) })
+        } else if (cfg.shape == IslandShape.NOTCH && !landscape) {
+            val nw = max(cw, (primary?.width ?: 0) + 2 * dp(44f)).coerceAtMost(max(maxRight - minX, 1))
+            val nh = max(max(bar, (primary?.bottom ?: 0) + dp(6f)), dp(28f))
+            val cx = if (primary != null && cfg.position == IslandPosition.AUTO) primary.centerX else x + cw / 2f
+            val nx = clampRange((cx - nw / 2f).roundToInt(), minX, maxRight - nw)
+            val notch = RectPx(nx, 0, nx + nw, nh)
+            compactPlacement = IslandPlacement(nx, 0, nw, nh, IslandAnchor.CENTER, source, "a notch from the top edge", hitRect(notch, dp(MIN_TOUCH_DP), w, h), keepOutFor(notch, valid, gap))
+        }
         if (!i.expanded) return compactPlacement
         return expand(compactPlacement, i, ::dp, valid, w, h, ins, margin, gap, scale)
     }

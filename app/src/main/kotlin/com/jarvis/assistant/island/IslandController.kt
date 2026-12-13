@@ -25,6 +25,7 @@ import com.jarvis.core.island.IslandInputs
 import com.jarvis.core.island.IslandMode
 import com.jarvis.core.island.IslandPlacement
 import com.jarvis.core.island.IslandPosition
+import com.jarvis.core.island.IslandShape
 import com.jarvis.core.island.IslandReducer
 import com.jarvis.core.island.IslandUiState
 import com.jarvis.core.island.RectPx
@@ -55,7 +56,7 @@ class IslandController(private val service: Context, private val c: AppContainer
     private val scope = CoroutineScope(SupervisorJob() + MainThread + c.appLog.coroutineHandler)
     private val reducer = IslandReducer(
         collapseMs = { c.settings.int(Keys.ISLAND_COLLAPSE_SECONDS, 4).coerceIn(2, 20) * 1000L },
-        alwaysVisible = { c.settings.flag(Keys.ISLAND_ALWAYS_VISIBLE, false) },
+        alwaysVisible = { c.settings.flag(Keys.ISLAND_ALWAYS_VISIBLE, true) },
         lockedText = service.getString(R.string.svc_locked_reply),
         lockedReminderText = service.getString(R.string.notif_reminder_title),
     )
@@ -91,7 +92,7 @@ class IslandController(private val service: Context, private val c: AppContainer
         }
         scope.launch { AssistantBus.levels.collect { dispatch(IslandInput.Level(it)) } }
         // step aside while JARVIS itself is on screen (setting), come back when it is left
-        scope.launch { AppForeground.visible.collect { render(animate = false) } }
+        scope.launch { AppForeground.visible.collect { if (c.settings.flag(Keys.ISLAND_HIDE_IN_APP, false)) render(animate = false) } }
     }
 
     fun stop() {
@@ -139,37 +140,59 @@ class IslandController(private val service: Context, private val c: AppContainer
         IslandPosition.fromSetting(c.settings.get(Keys.ISLAND_POSITION)),
         c.settings.int(Keys.ISLAND_OFFSET_X, 0).toFloat(), c.settings.int(Keys.ISLAND_OFFSET_Y, 0).toFloat(),
         c.settings.int(Keys.ISLAND_SIZE, 100),
+        followDevice = c.settings.flag(Keys.ISLAND_FOLLOW_ROTATION, true),
+        shape = currentShape(),
+        ringGapDp = c.settings.int(Keys.ISLAND_RING_GAP, 3).toFloat(),
+        ringNudgeXdp = c.settings.int(Keys.ISLAND_RING_X, 0).toFloat(),
+        ringNudgeYdp = c.settings.int(Keys.ISLAND_RING_Y, 0).toFloat(),
     )
+
+    /** The style the user picked; RING shows only at rest, any activity opens the full island (v1.1). */
+    private fun currentShape(): IslandShape {
+        val chosen = IslandShape.fromSetting(c.settings.get(Keys.ISLAND_STYLE, "ring"))
+        return if (chosen == IslandShape.RING && (state.mode != IslandMode.IDLE || state.expanded || chat != null)) IslandShape.PILL else chosen
+    }
 
     private fun place(expanded: Boolean, cfg: IslandConfig = config()): IslandPlacement {
         val info = display ?: CutoutDetector.read(windowContext, view).also { display = it }
-        return IslandGeometry.place(IslandInputs(info.width, info.height, info.density, info.rotation, info.statusBar, info.insets, info.cutouts, cfg, expanded))
+        return IslandGeometry.place(IslandInputs(info.width, info.height, info.density, info.rotation, info.statusBar, info.insets, info.cutouts, cfg, expanded,
+            lenses = info.lenses))
     }
 
     private fun render(animate: Boolean, relayoutWindow: Boolean = true) {
         val s = state
         if (s.mode == IslandMode.HIDDEN || hiddenBehindApp()) { detach(); return }
-        val p = place(s.expanded)
+        val cfg = config()
+        val p = place(s.expanded, cfg)
         val v = view ?: attach(p)
         if (v == null) return
+        v.shape = cfg.shape
         val shrinking = lastExpanded && !s.expanded
         lastExpanded = s.expanded
         val win = winRect ?: p.hit
-        if (shrinking) {
-            // keep the large window until the collapse animation has finished, then shrink it
+        if (shrinking || shrinkJob?.isActive == true && !s.expanded) {
+            // Keep the large window until the collapse animation has finished, then shrink it once. Renders that arrive meanwhile (a level, a new line of
+            // text) only redraw inside the large window instead of resizing it mid-animation, which is what made the island flicker and jump.
             v.bind(s, p, win, animate)
-            shrinkJob?.cancel()
-            shrinkJob = scope.launch { delay(260); applyWindow(p); view?.bind(state, p, p.hit, animate = false) }
+            if (shrinking) {
+                shrinkJob?.cancel()
+                shrinkJob = scope.launch {
+                    delay(SHRINK_DELAY_MS)
+                    val now = place(state.expanded)
+                    if (!state.expanded && view != null) { applyWindow(now); view?.bind(state, now, now.hit, animate = false) }
+                }
+            }
         } else {
             shrinkJob?.cancel()
-            if (relayoutWindow || winRect != p.hit) applyWindow(p)
-            v.bind(s, p, p.hit, animate)
+            if (winRect != p.hit) applyWindow(p)          // grow first (the view keeps the pill where it was), then animate inside the new window
+            v.bind(s, p, winRect ?: p.hit, animate)
         }
     }
 
     /** JARVIS is on screen and the user asked the island not to cover it (a settings preview is always allowed to show). */
     private fun hiddenBehindApp(): Boolean =
-        c.settings.flag(Keys.ISLAND_HIDE_IN_APP, true) && AppForeground.activityVisible && chat == null && SystemClock.elapsedRealtime() > previewUntilMs
+        c.settings.flag(Keys.ISLAND_HIDE_IN_APP, false) && AppForeground.activityVisible && chat == null && state.mode == IslandMode.IDLE &&
+            SystemClock.elapsedRealtime() > previewUntilMs
 
     private fun params(p: IslandPlacement): WindowManager.LayoutParams = WindowManager.LayoutParams(
         p.hit.width, p.hit.height, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
@@ -230,7 +253,30 @@ class IslandController(private val service: Context, private val c: AppContainer
 
     override fun onTalk() { openChat(listen = true); dispatch(IslandInput.Close) }
 
-    override fun onType() { openChat(listen = false); dispatch(IslandInput.Close) }
+    /** v1.4.4: Type opens the mini chat right under the island (or the app, if the mini chat is switched off). */
+    override fun onType() {
+        if (c.settings.flag(Keys.ISLAND_SWIPE_CHAT, true)) openMiniChat() else { openChat(listen = false); dispatch(IslandInput.Close) }
+    }
+
+    override fun onOpen() { openChat(listen = false); dispatch(IslandInput.Close) }
+
+    override fun onPullStart() {
+        if (state.expanded) return
+        shrinkJob?.cancel()
+        val compact = place(false); val big = place(true)
+        applyWindow(big)
+        view?.beginPull(compact, big, winRect ?: big.hit)
+    }
+
+    override fun onPullEnd(commit: Boolean) {
+        if (view == null) return
+        if (commit) {
+            if (!state.expanded) dispatch(IslandInput.Tap) else render(animate = true)       // the card settles from where the finger let go
+        } else {
+            lastExpanded = true                                                               // springs back, then the window shrinks again
+            render(animate = true)
+        }
+    }
 
     private fun openChat(listen: Boolean) {
         // The overlay is a visible window, which is what lets Android 10+ start an activity from here.
@@ -375,12 +421,18 @@ class IslandController(private val service: Context, private val c: AppContainer
         val info = display ?: return
         // offsets are stored relative to where the geometry would have put the island with no offsets
         val base = place(expanded = false, cfg = config().copy(offsetXdp = 0f, offsetYdp = 0f))
-        val ox = ((params.x - base.hit.left) / info.density).roundToInt()
-        val oy = ((params.y - base.hit.top) / info.density).roundToInt()
+        // offsets live in the phone's natural orientation, so a spot chosen in landscape is the same physical spot in portrait
+        val cfgNow = config()
+        val (nx, ny) = if (cfgNow.followDevice) IslandGeometry.toNaturalDelta(info.rotation, params.x - base.hit.left, params.y - base.hit.top)
+                       else (params.x - base.hit.left) to (params.y - base.hit.top)
+        val ox = (nx / info.density).roundToInt()
+        val oy = (ny / info.density).roundToInt()
         c.settings.set(Keys.ISLAND_OFFSET_X, ox.toString())
         c.settings.set(Keys.ISLAND_OFFSET_Y, oy.toString())
         c.appLog.i("Island", "moved by the user to offset ($ox, $oy) dp")
         view?.endMoveMode()
         render(animate = false)
     }
+
+    private companion object { const val SHRINK_DELAY_MS = 280L }
 }

@@ -101,15 +101,20 @@ class Settings(private val store: SettingsStore) {
             Keys.PREFER_ON_DEVICE_SPEECH to "Off", // Off = the phone's default recogniser (often cloud-backed); On = on-device only
             // island
             Keys.ISLAND_ENABLED to "Off",          // needs the overlay permission, so opt-in
+            Keys.ISLAND_STYLE to "ring",           // v1.1: ring (arcs beside the camera at rest) | notch | pill
             Keys.ISLAND_POSITION to "auto",        // auto (follow the display cutout) | left | center | right
             Keys.ISLAND_OFFSET_X to "0",
             Keys.ISLAND_OFFSET_Y to "0",
             Keys.ISLAND_SIZE to "100",
+            Keys.ISLAND_FOLLOW_ROTATION to "true",
             Keys.ISLAND_COLLAPSE_SECONDS to "4",
-            Keys.ISLAND_ALWAYS_VISIBLE to "Off",
+            Keys.ISLAND_ALWAYS_VISIBLE to "On",     // v1.0: a real dynamic island stays put; it only grows and shrinks
             Keys.ISLAND_SPEAK to "Off",
             Keys.ISLAND_SWIPE_CHAT to "On",        // drag the island down to open a small chat bar in place (instead of opening the app)
-            Keys.ISLAND_HIDE_IN_APP to "On",       // the island would cover JARVIS's own title bar, so it steps aside while JARVIS is open
+            Keys.ISLAND_HIDE_IN_APP to "Off",
+            Keys.ISLAND_RING_GAP to "3",
+            Keys.ISLAND_RING_X to "0",
+            Keys.ISLAND_RING_Y to "0",      // v1.0: stepping aside made the island blink off every time JARVIS opened; the new layout leaves room for it
             // lock screen
             Keys.LOCK_MODE_ENABLED to "Off",
             Keys.LOCK_PRIVACY to "strict",         // strict | balanced | open
@@ -156,6 +161,12 @@ class Settings(private val store: SettingsStore) {
             Keys.LINK_MIRROR_NOTIFICATIONS to "Off",   // phone notifications on the PC: opt-in (needs the notification listener too)
             Keys.LINK_ACCEPT_FILES to "On",
             Keys.LINK_HANDOFF to "On",
+            Keys.CRASH_REPORTS to "On",
+            Keys.EAR_ALLOW to "ask",
+            Keys.EAR_MAX_MINUTES to "60",
+            Keys.VOICE_ENGINE to "auto",
+            Keys.VOICE_TTS to "auto",
+            Keys.VOICE_PACKS_AUTO to "On",
             Keys.PREFERRED_CLOUD to "auto",         // let the AI pick the right contact when the recogniser misheard the name (sends only a few similar-sounding names)
         )
     }
@@ -216,7 +227,9 @@ object Keys {
 
     const val ISLAND_ENABLED = "IslandEnabled"
     const val ISLAND_POSITION = "IslandPosition"
+    const val ISLAND_STYLE = "IslandStyle"
     const val ISLAND_OFFSET_X = "IslandOffsetX"
+    const val ISLAND_FOLLOW_ROTATION = "IslandFollowRotation"
     const val ISLAND_OFFSET_Y = "IslandOffsetY"
     const val ISLAND_SIZE = "IslandSize"
     const val ISLAND_COLLAPSE_SECONDS = "IslandCollapseSeconds"
@@ -224,6 +237,9 @@ object Keys {
     const val ISLAND_SPEAK = "IslandSpeak"
     const val ISLAND_SWIPE_CHAT = "IslandSwipeChat"
     const val ISLAND_HIDE_IN_APP = "IslandHideInApp"
+    const val ISLAND_RING_GAP = "IslandRingGap"          // v1.3: dp between the camera lens and the ring's arcs
+    const val ISLAND_RING_X = "IslandRingX"              // v1.3: fine shift of the ring (dp), for phones that report the camera slightly off
+    const val ISLAND_RING_Y = "IslandRingY"
 
     const val LOCK_MODE_ENABLED = "LockModeEnabled"
     const val LOCK_PRIVACY = "LockPrivacy"
@@ -275,6 +291,15 @@ object Keys {
     const val LINK_MIRROR_NOTIFICATIONS = "LinkMirrorNotifications"
     const val LINK_ACCEPT_FILES = "LinkAcceptFiles"
     const val LINK_HANDOFF = "LinkHandoff"
+    const val CRASH_REPORTS = "CrashReports"          // send crash / problem reports to the JARVIS Server set as the link server
+    const val EAR_ALLOW = "EarAllow"                   // Walls with Ear: may the PC listen through this phone's mic? ask | allow | off
+    const val EAR_MAX_MINUTES = "EarMaxMinutes"
+    const val FAST_COMMANDS = "FastCommands"           // v1.4.1: clear single commands skip the AI round trip
+    const val LOCATION_GROUP = "LocationGroup"         // live location group code
+    const val LOCATION_SHARE_UNTIL = "LocationShareUntil"
+    const val VOICE_ENGINE = "VoiceEngine"             // auto (Jarvis' own offline voice once downloaded) | system
+    const val VOICE_TTS = "VoiceTts"                   // auto (Piper "Alan", like the PC) | system
+    const val VOICE_PACKS_AUTO = "VoicePacksAuto"      // download the offline voice on Wi-Fi by itself
     const val LINK_DEVICE_ID = "LinkDeviceId"
     const val LINK_DEVICE_NAME = "LinkDeviceName"
     const val LINK_PEERS = "LinkPeers"

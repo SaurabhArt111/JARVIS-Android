@@ -231,6 +231,7 @@ class DefaultAssistantEngine(
         services.log.i("Engine", "handled a request in ${services.clock.nowMs() - t0} ms -> kind=${reply.kind} ok=${reply.ok}")
         if (reply.kind != ReplyKind.ERROR && reply.extras["duplicate"] != true) {
             services.memory.rememberTurn(text, reply.text)
+            if (reply.kind == ReplyKind.CHAT && !reply.sensitive && reply.extras["expect_reply"] != true) com.jarvis.core.tools.impl.FollowupMemory.f.rememberReply(reply.text)
             if (reply.kind == ReplyKind.ACTION && reply.ok) dialog.noteAction(reply.text.take(140).trimEnd('.'))
             afterTurn(text, reply, lock, origin)
         }
@@ -242,6 +243,12 @@ class DefaultAssistantEngine(
         if (Safety.isDeleteRequest(text)) return AssistantReply(Safety.refusal(text), ok = false, kind = ReplyKind.BLOCKED, icon = "shield")
         var clean = stripWake(text, services.settings.wakeWords()).ifEmpty { text }
         if (dialog.waiting() != null) dialog.resume(clean)?.let { return it }
+        if (depth == 0) {
+            when (val fu = followups(clean, ctx)) {
+                is AssistantReply -> return fu
+                is String -> clean = fu
+            }
+        }
         val (pre, rewritten) = memoryAndLink(clean, ctx, depth)
         if (pre != null) return pre
         clean = rewritten
@@ -255,6 +262,9 @@ class DefaultAssistantEngine(
                 "key", listOf(Requirement.API_KEY), listOf(T.grantAction(Requirement.API_KEY)),
             )
         }
+        // v1.4.1: unmistakable single commands ("call Mom", "open WhatsApp", "flashlight on", "timer 5 minutes") run straight away through
+        // the same tool executor - no AI round trip first. That round trip was most of the delay for calls and opening apps.
+        if (services.settings.flag(Keys.FAST_COMMANDS, true)) fastPath(clean, ctx)?.let { return it }
         return try {
             val online = onlineProvider()
             val prompt = Prompts.agent(services.settings.assistantName(), services.settings.userName(), services.clock.now(), worldBlock(ctx.lock, online, clean))
@@ -270,6 +280,51 @@ class DefaultAssistantEngine(
             }
         }
     }
+
+    // ================================================================================================ follow-ups (docs/tests/followup_cases.json)
+    /**
+     * "call him" / "send it to her" / "play the 4th one" are resolved from what was said before; "find the best songs of X and play the 4th" runs as two
+     * steps; WhatsApp calls, nearby places, location and Walls with Ear requests go straight to their tool (no AI needed). Returns the text to go on with,
+     * or a finished reply.
+     */
+    private suspend fun followups(clean: String, ctx: ToolContext): Any {
+        val fu = com.jarvis.core.tools.impl.FollowupMemory.f
+        val resolved = fu.resolve(clean)
+        if (resolved != clean) { services.log.i("Engine", "follow-up resolved"); _events.tryEmit(EngineEvent.Thinking(resolved.take(80))) }
+        fu.split(resolved)?.let { steps ->
+            _events.tryEmit(EngineEvent.Thinking("Finding ${steps[0].second}…"))
+            val ex = executor.execute("find_songs", mapOf("query" to steps[0].second, "pick" to steps[1].second.toInt()), ctx)
+            return ex.outcome.reply ?: AssistantReply(ex.outcome.note, ok = ex.outcome.ok, icon = "music")
+        }
+        val wa = fu.needsConfirmation(resolved)
+        if (wa.isNotEmpty()) {
+            val who = Regex("(?i)\\b(?:please|jarvis|make|place|start|do|a|an|the|whats ?app|wa|video|voice|audio|call|calling|on|with|to|my|phone|now)\\b").replace(resolved, " ")
+                .replace(Regex("\\s+"), " ").trim(' ', ',', '.', '!', '?')
+            if (who.isNotEmpty()) {
+                fu.rememberPerson(who)
+                val ex = executor.execute("call", mapOf("contact" to who, "service" to "whatsapp", "video" to resolved.lowercase().contains("video")), ctx)
+                return ex.outcome.reply ?: AssistantReply(ex.outcome.note, ok = ex.outcome.ok, icon = "phone")
+            }
+        }
+        SPLIT.matchEntire(resolved)?.let { m ->                    // "open YouTube in split screen" / "... in a floating window"
+            val ex = executor.execute("open_split", mapOf("app" to m.groupValues[1].trim(), "mode" to if (m.groupValues[2].lowercase().contains("split")) "split" else "floating"), ctx)
+            return ex.outcome.reply ?: AssistantReply(ex.outcome.note, ok = ex.outcome.ok, icon = "columns")
+        }
+        fu.direct(resolved)?.let { (tool, args0) ->
+            var args: Map<String, Any?> = args0
+            if (tool == "ear" && args0["action"] == "listen" && Regex("(?i)\\b(?:phone|mobile)(?:'?s)?\\b").containsMatchIn(resolved) &&
+                !Regex("(?i)\\b(?:pc|computer|laptop|desktop)(?:'?s)?\\s+(?:mic|microphone)\\b|listen (?:to|through) (?:my |the )?(?:pc|computer|laptop|desktop)").containsMatchIn(resolved))
+                args = mapOf("action" to "stream")                        // "turn on my phone's mic and play it on the PC": the PC listens to this phone
+            if (tool == "location" && args0["action"] == "where_is_phone") args = mapOf("action" to "where_am_i")
+            _events.tryEmit(EngineEvent.Thinking(when (tool) { "places" -> "Searching nearby…"; "ear" -> "Connecting the microphone…"; else -> "Checking the location…" }))
+            val ex = executor.execute(tool, args, ctx)
+            return ex.outcome.reply ?: AssistantReply(ex.outcome.note, ok = ex.outcome.ok, icon = "map-pin")
+        }
+        fu.noteRequest(resolved)
+        return resolved
+    }
+
+    private val SPLIT = Regex("(?i)^(?:please\\s+)?(?:open|launch|start|show)\\s+(.+?)\\s+(?:in|as|on)\\s+(?:a\\s+|the\\s+)?(split(?:\\s*screen|\\s+view|\\s+window)?|floating(?:\\s+window)?|pop[\\s-]?up(?:\\s+window)?|small window|mini window)\\s*[.!?]*$")
 
     // ================================================================================================ memory + PC link
     private fun brainOn(): Brain? = brain?.takeIf { services.settings.flag(Keys.BRAIN_ENABLED, true) }
@@ -303,6 +358,13 @@ class DefaultAssistantEngine(
             if (!locked) clean = b.expand(clean)
         }
         val link = pcProvider()
+        if (link != null && ctx.origin != Origin.REMOTE && link.paired()) Handoff.bandoorAction(clean)?.let { act ->
+            if (act == "unlock" && locked) return AssistantReply("Unlock this phone first, then I can open your PC.", ok = false, kind = ReplyKind.BLOCKED, icon = "lock") to clean
+            _events.tryEmit(EngineEvent.Thinking(if (act == "lock") "Sealing ${link.pcName()}…" else "Talking to ${link.pcName()}…"))
+            val res = link.bandoor(act)
+            val t = res.text.trim().ifEmpty { if (res.ok) "Done." else "Your PC couldn't do that." }
+            return AssistantReply(t, ok = res.ok, kind = if (res.ok) ReplyKind.ACTION else ReplyKind.ERROR, icon = if (act == "unlock") "unlock" else "lock") to clean
+        }
         if (link != null && ctx.origin != Origin.REMOTE && link.paired() && services.settings.flag(Keys.LINK_HANDOFF, true)) {
             val r = Handoff.route(clean, "android")
             if (r.target == "pc") {
@@ -365,6 +427,22 @@ class DefaultAssistantEngine(
             return AssistantReply(Honesty.HONEST_FALLBACK, ok = false, kind = ReplyKind.CHAT, icon = "help-circle")
         }
         return AssistantReply(ans.ifEmpty { "I didn't catch that — could you say it again?" }, kind = ReplyKind.CHAT, icon = "message")
+    }
+
+    private val fastTools = setOf("call", "call_history", "open", "alarm", "timer", "system", "media", "navigate", "read_notifications", "calculate")
+    private val fastWords = Regex("(?i)\\b(?:and then|then|after that|and also|if|unless|why|how|what|explain|tell me about|should|best|recommend)\\b")
+
+    /** A single, clear command that the offline parser understands fully, using one of the quick tools: done without the AI. Else null. */
+    private suspend fun fastPath(clean: String, ctx: ToolContext): AssistantReply? {
+        if (clean.length > 70 || fastWords.containsMatchIn(clean) || clean.contains(" and ", ignoreCase = true)) return null
+        val plan = try { parser.plan(clean, ctx) } catch (e: Exception) { null } ?: return null
+        val only = plan.steps.singleOrNull() as? OfflineParser.Step.Invoke ?: return null
+        if (plan.rest.isNotEmpty() || only.tool !in fastTools) return null
+        val t0 = services.clock.nowMs()
+        val ex = executor.execute(only.tool, only.args, ctx)
+        services.log.i("Engine", "fast command ${only.tool} in ${services.clock.nowMs() - t0} ms (no AI round trip)")
+        val reply = Compose.reply(ex.outcome.reply?.text.orEmpty(), listOf(ex), calledAny = ex.spec != null)
+        return reply.copy(extras = reply.extras + ("fast" to true))
     }
 
     /** The offline command parser: its steps run through the very same [ToolExecutor] as the agent's tool calls. Null = not understood. */

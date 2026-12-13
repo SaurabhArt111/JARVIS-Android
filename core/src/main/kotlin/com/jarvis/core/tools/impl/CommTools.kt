@@ -161,12 +161,16 @@ internal val SPEAKER_TAIL = Regex("""\s*[,.]?\s*\b(?:(?:on|in|with|using|over|th
 /** "call on speaker Mom" */
 internal val SPEAKER_HEAD = Regex("""^(?:(?:on|in|with|using)\s+(?:the\s+|my\s+)?$SPK(?:\s+mode)?|(?:loud\s*speakers?|speaker\s*phone))\s*,?\s+(?:to\s+)?""", RegexOption.IGNORE_CASE)
 
+/** Replies to "start a WhatsApp call?": yes-words, optionally followed by "call (to) <name>", or just "call <name>". */
+private val WA_ANSWER = Regex("""^(?:(?:yes|yeah|yep|yup|ya|haan|han|ji|sure|ok|okay|go ahead)[ ,]*)?(?:(?:please[ ,]+)?(?:call|ring|dial)(?:\s+to)?(?:\s+.{2,60})?)?$|^(?:no|nope|nah|don'?t|cancel)$""", RegexOption.IGNORE_CASE)
+
 class CallTool : Tool {
     override val spec = ToolSpec(
         "call", "Phone call to a contact or number. Places the call directly when JARVIS has phone permission, otherwise opens the dialer with the number ready. " +
             "service=meet opens a new Google Meet video call in the browser. action=answer answers the ringing call, action=hang_up ends the current call.",
         mapOf(
-            "contact" to T.p("Contact name or phone number"), "service" to T.p("phone | meet (optional)"),
+            "contact" to T.p("Contact name or phone number"), "service" to T.p("phone | whatsapp | meet (optional); whatsapp needs video=true for a video call"),
+            "video" to T.p("true for a WhatsApp video call", "boolean"),
             "action" to T.p("call (default) | answer | hang_up", enum = listOf("call", "answer", "hang_up")),
             "speaker" to T.p("true to start the call on the loudspeaker (\"call Mom on speaker\")", "boolean"),
         ),
@@ -197,6 +201,35 @@ class CallTool : Tool {
         }
         var who = args.str("contact", "to", "person", "number", "name")
         if (who.isEmpty()) return T.fail("Who should I call?", "phone")
+        if (service.contains("whatsapp") || service == "wa") {
+            val video = args.bool("video") == true || service.contains("video") || args.str("type").lowercase().contains("video")
+            val kind = if (video) "video" else "voice"
+            suspend fun place(): AssistantReply = ContactFlow.resolve(who, ctx, "call") { name, number ->
+                val r = svc.calls.whatsappCall(number, name, video)
+                if (r.ok) Outcome(true, r.message.ifBlank { "Started a WhatsApp $kind call to $name." }, AssistantReply(r.message.ifBlank { "WhatsApp $kind call to $name." }, icon = "phone", sensitive = true), verified = false)
+                else T.failed(r, "I couldn't start the WhatsApp call.", "phone")
+            }.let { it.reply ?: AssistantReply(it.note, ok = it.ok, icon = "phone") }
+            // WhatsApp calls are confirmed first (a request handed over by the PC was already confirmed there)
+            if (ctx.origin == com.jarvis.core.model.Origin.REMOTE || args.bool("confirmed") == true) return Outcome(true, "WhatsApp call requested.", place(), verified = false)
+            // v1.4.5: "yes", "yes call", and also "yes call Rishabh Maurya" / "call Rishabh Maurya" (a corrected name) - only a plain no cancels
+            ctx.dialog.ask("wa-call", answers = WA_ANSWER) { answer ->
+                val a = answer.trim(' ', '.', '!', '?', ',')
+                val renamed = Regex("""(?i)\b(?:call|ring|dial)\s+(?:to\s+)?(.+)$""").find(a)?.groupValues?.get(1)?.trim()
+                    ?.replace(Regex("""(?i)\s+(?:on|in)\s+whats\s*app(?:\s+business)?$"""), "")
+                    ?.takeIf { it.isNotBlank() && it.lowercase() !in setOf("him", "her", "them", "it") && !it.equals(who, true) && it.split(' ').size <= 4 }
+                when {
+                    T.isNo(a) -> AssistantReply.chat("Okay, I won't call.", "x")
+                    renamed != null -> { who = renamed; place() }
+                    T.isYes(a) || Regex("""(?i)^(?:yes|yeah|yep|yup|haan|ok|okay|sure)\b""").containsMatchIn(a) -> place()
+                    else -> AssistantReply.chat("Okay, I won't call.", "x")
+                }
+            }
+            val q = "Start a WhatsApp $kind call with $who? Say yes to call."
+            return Outcome(true, "ASKED THE USER to confirm the WhatsApp call; nothing has been done yet. Do not say it was done.",
+                AssistantReply(q, kind = com.jarvis.core.model.ReplyKind.CHAT, icon = "phone",
+                    actions = listOf(UiAction("Call", ActionType.CONFIRM, mapOf("answer" to "yes")), UiAction("Cancel", ActionType.CANCEL, mapOf("answer" to "no"))),
+                    extras = mapOf("expect_reply" to true, "question" to true, "pending" to "wa-call")))
+        }
         // "call Mom on speaker" must not look for a contact called "Mom on speaker"
         var speaker = args.bool("speaker", "speakerphone", "loudspeaker")
         SPEAKER_TAIL.find(who)?.let { who = who.removeRange(it.range).trim(' ', ',', '.'); speaker = true }
@@ -215,7 +248,83 @@ class CallTool : Tool {
     }
 }
 
+// ===================================================================================================== open_chat
+/**
+ * v1.4.5: "open WhatsApp chat with Priya", "open the Chhichhore group in WhatsApp" - opens the chat, nothing is called or sent.
+ * A saved contact opens straight through WhatsApp's own chat link. A group (or a name that isn't a contact) has no link, so JARVIS opens
+ * WhatsApp, searches the name and taps the chat - only with the accessibility service on and "Find chats in WhatsApp" allowed.
+ */
+class OpenChatTool : Tool {
+    override val spec = ToolSpec(
+        "open_chat", "Open a WhatsApp chat with a contact, or a WhatsApp group, by name. Opens only - never calls, never sends. Use this for \"open X chat\", " +
+            "\"open the X group in WhatsApp\", \"go to my chat with X\".",
+        mapOf("name" to T.p("Contact or group name, as said"), "group" to T.p("true when it is a group", "boolean")),
+        listOf("name"), Capability.COMMUNICATION, LockClass.PERSONAL,
+    )
+
+    override suspend fun execute(args: Args, ctx: ToolContext): Outcome {
+        val svc = ctx.services
+        val name = args.str("name", "contact", "group", "chat", "to").trim().trim('"', '“', '”')
+        if (name.isEmpty()) return T.fail("Which chat should I open?", "message")
+        val group = args.bool("group") == true
+        if (!group) {
+            val res = try { svc.contacts.search(name, 3) } catch (e: Exception) { null }
+            val best = res?.matches?.firstOrNull()
+            val number = best?.let { m -> (m.numbers.firstOrNull { it.primary } ?: m.numbers.firstOrNull())?.number }
+            if (best != null && number != null && (res.bestScore >= 0.9 || res.matches.size == 1)) {
+                val r = svc.messaging.openChat(MessagingApp.WHATSAPP, number, "")
+                if (r.ok) return Outcome(true, "Opened the WhatsApp chat with ${best.displayName}. Nothing was sent.",
+                    AssistantReply("Opening your WhatsApp chat with ${best.displayName}.", icon = "message-circle"), verified = false)
+            }
+        }
+        val r = svc.navigator.openWhatsAppChat(name)
+        if (r.ok) return Outcome(true, r.message, AssistantReply(r.message, icon = "message-circle"), verified = false)
+        // last resort: open WhatsApp itself and say why the chat couldn't be opened
+        val wa = svc.apps.resolve("WhatsApp").firstOrNull()
+        val app = wa?.let { svc.apps.launch(it) } ?: com.jarvis.core.ports.ActionResult.fail("WhatsApp isn't installed.")
+        val why = r.message.ifBlank { "I couldn't open that chat." }
+        return if (app.ok) Outcome(false, why, AssistantReply("Opened WhatsApp. $why", ok = false, icon = "message-circle"), verified = false)
+        else T.failed(r, why, "message")
+    }
+}
+
 // ===================================================================================================== read_notifications
+/** v1.4.2: "who do I call the most?", "how many missed calls this week?", "how long did I talk to Mom this month?" - from the call log. */
+class CallHistoryTool : Tool {
+    override val spec = ToolSpec(
+        "call_history", "Summarise the phone's call history: who the user calls most, missed calls, total talk time, or the calls with one person. " +
+            "Needs the optional call-log permission (asked with phone calls).",
+        mapOf("days" to T.p("How many days back (default 30)", "integer"), "person" to T.p("Only this person (optional)"),
+            "focus" to T.p("top | missed | person | total", enum = listOf("top", "missed", "person", "total"))),
+        emptyList(), Capability.COMMUNICATION, LockClass.PERSONAL, isAction = false,
+    )
+
+    private fun dur(sec: Long) = if (sec >= 3600) "${sec / 3600} h ${sec % 3600 / 60} min" else "${(sec / 60).coerceAtLeast(if (sec > 0) 1 else 0)} min"
+
+    override suspend fun execute(args: Args, ctx: ToolContext): Outcome {
+        val days = (args.int("days") ?: 30).coerceIn(1, 365)
+        val st = ctx.services.contacts.callStats(days)
+            ?: return T.fail("I need permission to read your call history for that (allow Phone in JARVIS's permissions).", "phone", listOf(Requirement.CALL_PHONE))
+        if (st.total == 0) return T.info("No calls in the last $days days.", T.reply("No calls in the last $days days.", "phone"))
+        val person = args.str("person", "contact", "name").lowercase()
+        val focus = args.str("focus").lowercase().ifBlank { if (person.isNotEmpty()) "person" else "top" }
+        val text = when (focus) {
+            "person" -> {
+                val p = st.people.firstOrNull { it.name.lowercase().contains(person) } ?: return T.info("No calls with $person in the last $days days.", T.reply("No calls with $person in the last $days days.", "phone"))
+                "${p.name}: ${p.calls} call(s) in $days days (${p.outgoing} made, ${p.incoming} received, ${p.missed} missed), ${dur(p.totalSec)} in total."
+            }
+            "missed" -> {
+                val who = st.people.filter { it.missed > 0 }.sortedByDescending { it.missed }.take(5)
+                "${st.missed} missed call(s) in the last $days days" + (if (who.isNotEmpty()) ": " + who.joinToString(", ") { "${it.name} (${it.missed})" } else "") + "."
+            }
+            "total" -> "${st.total} calls in the last $days days, ${dur(st.totalSec)} on the phone, ${st.missed} missed."
+            else -> "Your most-called in the last $days days: " + st.people.take(5).joinToString(", ") { "${it.name} (${it.calls})" } +
+                ". ${st.total} calls in total, ${dur(st.totalSec)} talking."
+        }
+        return T.info(text, T.reply(text, "phone"))
+    }
+}
+
 class ReadNotificationsTool : Tool {
     override val spec = ToolSpec(
         "read_notifications", "Read the notifications currently on the phone (newest first). Filter by app or words. Needs notification access.",

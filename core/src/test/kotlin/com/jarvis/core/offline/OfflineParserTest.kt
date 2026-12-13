@@ -46,6 +46,9 @@ class OfflineParserTest {
     @Test fun flashlightAndDnd() {
         assertEquals("flashlight_on", args("turn on the flashlight")["action"])
         assertEquals("flashlight_off", args("torch off")["action"])
+        assertEquals("flashlight_on", args("open flashlight")["action"])
+        assertEquals("flashlight_off", args("close the torch")["action"])
+        assertEquals("flashlight_off", args("turn the flashlight off")["action"])
         assertEquals("dnd_on", args("do not disturb on")["action"])
     }
 
@@ -53,6 +56,16 @@ class OfflineParserTest {
         assertEquals("open" to "spotify", single("open spotify").let { it.tool to it.args["target"] })
         assertEquals("youtube" to "brave", single("open youtube in brave").args.let { it["target"] to it["in_app"] })
         assertEquals("wifi settings", args("open wifi settings")["target"])
+    }
+
+    /** v1.4.5: a WhatsApp chat or group is opened, not taken for an app name (or a call). */
+    @Test fun openingAWhatsAppChatOrGroup() {
+        assertEquals("open_chat" to "chhichhore", single("open WhatsApp chhichhore chat").let { it.tool to it.args["name"] })
+        single("open chhichhore group chat in whatsapp").let { assertEquals("open_chat", it.tool); assertEquals("chhichhore", it.args["name"]); assertEquals(true, it.args["group"]) }
+        assertEquals("priya", args("open whatsapp chat with priya")["name"])
+        assertEquals("priya", args("open my chat with priya on whatsapp")["name"])
+        assertEquals("open", single("open whatsapp").tool)
+        assertEquals("open", single("open whatsapp business").tool)
     }
 
     @Test fun announcingAnIntentIsARequest() {
@@ -160,5 +173,25 @@ class OfflineParserTest {
         val step = parser.plan("open spotify", locked)!!.steps.single() as Step.Invoke
         val ex = kotlinx.coroutines.runBlocking { executor.execute(step.tool, step.args, locked) }
         assertFalse(ex.outcome.ok); assertTrue(env.apps.launched.isEmpty())
+    }
+
+    // v1.4.2
+    @org.junit.Test fun callsVolumesAndRecents() {
+        assertEquals("answer", args("pick up the call")["action"])
+        assertEquals("answer", args("answer the phone")["action"])
+        assertEquals("hang_up", args("hang up")["action"])
+        assertEquals("hang_up", args("cut the call")["action"])
+        assertEquals("call", args("set call volume to 80")["stream"])
+        assertEquals("80", args("set call volume to 80")["value"])
+        assertEquals("ring", args("ringtone volume up")["stream"])
+        assertEquals("volume_up", args("increase alarm volume")["action"])
+        assertEquals("clear_recents", args("clear my recent apps")["action"])
+        assertEquals("top", args("who do i call the most")["focus"])
+    }
+
+    @org.junit.Test fun aYesMayCarryTheAction() {
+        val T = com.jarvis.core.tools.impl.YesNo
+        for (y in listOf("yes call", "yes", "ok go ahead", "yes please call", "haan call", "yeah call him", "sure")) org.junit.Assert.assertTrue(y, T.isYes(y))
+        for (n in listOf("no", "no thanks", "cancel", "yes no")) org.junit.Assert.assertFalse(n, T.isYes(n))
     }
 }

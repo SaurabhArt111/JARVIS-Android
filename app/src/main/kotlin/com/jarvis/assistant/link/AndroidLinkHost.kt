@@ -22,6 +22,7 @@ import com.jarvis.assistant.R
 import com.jarvis.assistant.di.AppContainer
 import com.jarvis.assistant.platform.NotificationHelper
 import com.jarvis.core.brain.Vault
+import com.jarvis.core.json.Json
 import com.jarvis.core.link.CmdResult
 import com.jarvis.core.link.FileSink
 import com.jarvis.core.link.LinkHost
@@ -40,12 +41,21 @@ class AndroidLinkHost(private val ctx: Context, private val c: AppContainer) : L
 
     override suspend fun runCommand(text: String, peer: LinkPeer, speak: Boolean): CmdResult {
         val reply = c.engine.submit(text, Origin.REMOTE, c.lockState.read(), echo = true)
-        return CmdResult(reply.ok, reply.text, reply.kind.name.lowercase())
+        // v1.4: the phone is waiting for an answer ("Your phone is locked. Do you want me to call …? Say yes") - kind "ask" tells the PC to
+        // send the user's next reply here instead of starting the request again (that was the endless "say yes" loop).
+        val asks = reply.extras["expect_reply"] == true || reply.extras["pending"] != null
+        return CmdResult(reply.ok, reply.text, if (asks) "ask" else reply.kind.name.lowercase())
     }
 
     override suspend fun runTool(tool: String, args: Map<String, Any?>, peer: LinkPeer): CmdResult {
         if (tool == "ring") return PhoneRinger.ring(ctx, c, peer.name)
         if (tool == "stop_ring") { PhoneRinger.stop(ctx); return CmdResult(true, "Stopped ringing.") }
+        if (tool == "location") {                     // "where is my phone" asked on the PC: the GPS position (location must be on; never switched on silently)
+            val (f, why) = c.extras.location(fresh = Json.bool(args["fresh"]) != false)
+            return if (f == null) CmdResult(false, why)
+            else CmdResult(true, "Your phone is at %.5f, %.5f (within about %.0f m).".format(java.util.Locale.ROOT, f.lat, f.lon, f.accM),
+                data = mapOf("lat" to f.lat, "lon" to f.lon, "acc" to f.accM, "at" to f.atMs, "src" to "phone"))
+        }
         val ex = c.engine.executor.execute(tool, args, ToolContext(c.services, Origin.REMOTE, c.lockState.read(), c.engine.dialog))
         val o = ex.outcome
         return CmdResult(o.ok, o.reply?.text?.takeIf { it.isNotBlank() } ?: o.note)
@@ -131,11 +141,33 @@ class AndroidLinkHost(private val ctx: Context, private val c: AppContainer) : L
         } catch (e: Exception) { }
         out["locked"] = c.lockState.read().deviceLocked
         try { c.services.media.nowPlaying()?.let { t -> out["playing"] = (t.title + if (t.artist.isNotBlank()) " - ${t.artist}" else "").take(100) } } catch (e: Exception) { }
-        out["caps"] = listOf("calls", "sms", "contacts", "notifications", "clipboard", "files", "flashlight", "ring")
+        out["caps"] = listOf("calls", "sms", "contacts", "notifications", "clipboard", "files", "flashlight", "ring", "ear", "location", "whatsapp_calls")
         return out
     }
 
     override fun vault(): Vault? = if (c.settings.flag(com.jarvis.core.settings.Keys.BRAIN_ENABLED, true)) c.brain.vault else null
+
+    override fun onMessage(type: String, m: Map<String, Any?>) {
+        when {
+            type.startsWith("ear_") -> Ear.onMessage(ctx, type, m)
+            type == "loc" -> {}                       // the PC doesn't send live positions (it has no GPS)
+            type == "cfg" -> com.jarvis.assistant.data.ServerSync.adoptFromPc(c, m)
+            type == "bandoor_state" -> {
+                LinkService.refresh(ctx)
+                // v1.4: someone is guessing the Barndoor PIN on the PC - from the 3rd wrong try the phone says so, with what to do
+                val wrong = (m["wrong"] as? Number)?.toInt() ?: 0
+                if (m["locked"] == true && wrong >= 3 && wrong != lastWrongTold) {
+                    lastWrongTold = wrong
+                    val wait = (m["wait"] as? Number)?.toInt() ?: 0
+                    c.notificationHelper.postServerMessage(ctx.getString(R.string.band_wrong_title, wrong),
+                        ctx.getString(R.string.band_wrong_text) + (if (wait > 0) " " + ctx.getString(R.string.band_wrong_wait, wait) else ""))
+                }
+                if (m["locked"] != true) lastWrongTold = 0
+            }
+        }
+    }
+
+    @Volatile private var lastWrongTold = 0
 
     override fun onEvent(event: String, data: Map<String, Any?>) {
         when (event) {
